@@ -1,0 +1,15 @@
+# cp .env.example .env, fill it in, then: docker compose up -d --build
+services:
+  noodle-pixum:
+    build: .
+    restart: unless-stopped
+    environment:
+      NOODLE_URL: ${NOODLE_URL}
+      NOODLE_API_KEY: ${NOODLE_API_KEY}
+      APP_PASSWORD: ${APP_PASSWORD:-}
+    ports:
+      - ${LISTEN:-127.0.0.1}:8095:8095
+    volumes:
+      - album-data:/data
+volumes:
+  album-data:

@@ -1,0 +1,119 @@
+import io
+import os
+import sqlite3
+import time
+import uuid
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from lxml import etree
+from PIL import Image
+
+import server
+from mcfx_writer import END_TAG
+
+TEMPLATE = os.environ.get('MCFX_TEMPLATE', 'template.mcfx')
+pytestmark = pytest.mark.skipif(not os.path.exists(TEMPLATE), reason='set MCFX_TEMPLATE')
+JPEG, HEIC, RAW = (str(uuid.UUID(int=n)) for n in (1, 2, 3))
+
+
+def picture(kind, size=(3000, 2000)):
+    data = io.BytesIO()
+    Image.new('RGB', size, 'navy').save(data, kind)
+    return data.getvalue()
+
+
+def noodle(request):
+    assert request.headers['x-api-key'] == 'key'
+    path = request.url.path
+    if path == '/api/search/metadata':
+        return httpx.Response(200, json={'assets': {'nextPage': '2', 'items': [
+            {'id': JPEG, 'originalFileName': 'a.jpg', 'width': 3000, 'height': 2000,
+             'localDateTime': '2026-01-01T00:00:00'}]}})
+    if path.endswith('/original'):
+        body = {JPEG: picture('JPEG'), HEIC: picture('HEIF')}.get(path.split('/')[3], b'raw data')
+        return httpx.Response(200, content=body)
+    return httpx.Response(200, content=picture('JPEG', (600, 400)),
+                          headers={'content-type': 'image/jpeg'})
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, 'DATA', tmp_path)
+    monkeypatch.setattr(server, 'URL', 'http://noodle')
+    monkeypatch.setattr(server, 'KEY', 'key')
+    monkeypatch.setattr(server, 'noodle', httpx.AsyncClient(
+        base_url='http://noodle/api', headers={'x-api-key': 'key'},
+        transport=httpx.MockTransport(noodle)))
+    with TestClient(server.app) as client:
+        yield client
+
+
+@pytest.fixture
+def project(client):
+    with open(TEMPLATE, 'rb') as file:
+        reply = client.post('/api/projects', params={'name': 'Trip: 2026'}, content=file.read())
+    assert reply.status_code == 200
+    return reply.json()
+
+
+def item(kind, **values):
+    return {'id': uuid.uuid4().hex, 'type': kind, 'x': 10, 'y': 10, 'w': 90, 'h': 60, **values}
+
+
+def test_design_survives_save_and_export(client, project):
+    url = f'/api/projects/{project["id"]}'
+    project['spreads']['2'] = {'background': {'left': '#ffeecc', 'right': None}, 'items': [
+        item('text', text='Under', size=20),
+        item('photo', asset=JPEG, zoom=2, fx=0, r=30, borderWidth=2, radius=5, opacity=.5),
+        item('photo', asset=HEIC), item('photo', asset=RAW), item('photo'),
+        item('shape', color='#123456'), item('text', text='Over', italic=True, valign='bottom')]}
+    project['spreads']['cover']['items'] = [item('photo', asset=JPEG, x=220)]
+    assert client.put(url, json=project).json() == {'rev': 2}
+    assert client.put(url, json=project).status_code == 409
+
+    client.post(f'{url}/export')
+    while (job := client.get(f'{url}/export').json())['state'] == 'running':
+        time.sleep(.05)
+    assert job['state'] == 'ready', job
+    assert any('preview' in w or 'fullsize' in w for w in job['warnings'])
+    assert any('empty photo frame' in w for w in job['warnings'])
+
+    reply = client.get(f'{url}/export.mcfx')
+    assert 'Trip_ 2026.mcfx' in reply.headers['content-disposition'].replace('%20', ' ')
+    target = server.DATA / 'check.mcfx'
+    target.write_bytes(reply.content)
+    with sqlite3.connect(target) as db:
+        files = dict(db.execute('SELECT Filename, Data FROM Files'))
+    data = files['data.mcf']
+    root = etree.fromstring(data[:data.index(END_TAG) + len(END_TAG)])
+    page = next(p for p in root.iter('page') if p.get('pagenr') == '2')
+    order = [(a.get('areatype'), int(a.find('position').get('zposition')))
+             for a in page.iter('area')]
+    assert [kind for kind, _ in order] == ['imagearea', 'textarea', 'imagearea', 'imagearea',
+                                           'imagearea', 'imagearea', 'textarea']
+    assert [z for _, z in order] == sorted({z for _, z in order})
+    for image in root.iter('image'):
+        body = files[image.get('filename').removeprefix('safecontainer:/')]
+        assert Image.open(io.BytesIO(body)).format in ('JPEG', 'PNG')
+
+
+def test_photos_are_listed(client):
+    reply = client.get('/api/photos', params={'album': str(uuid.uuid4())}).json()
+    assert reply['next'] == 2 and reply['items'][0]['w'] == 3000
+
+
+def test_rejects_bad_template(client):
+    assert client.post('/api/projects', params={'name': 'x'}, content=b'nope').status_code == 400
+    assert client.get('/api/projects').json() == []
+
+
+def test_password_and_foreign_sites(client, monkeypatch):
+    assert client.post('/api/projects', params={'name': 'x'},
+                       headers={'sec-fetch-site': 'cross-site'}).status_code == 403
+    monkeypatch.setattr(server, 'PASSWORD', 'sécret')
+    assert client.get('/api/projects').status_code == 401
+    assert client.get('/').status_code == 401
+    assert client.get('/', auth=('me', 'wrong')).status_code == 401
+    assert client.get('/', auth=('me', 'sécret')).status_code == 200

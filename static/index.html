@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Album maker</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<main id="home">
+  <h1>Your albums</h1>
+  <div id="projects"></div>
+  <form id="create">
+    <h2>New album</h2>
+    <label>Name <input name="name" required maxlength="200"></label>
+    <label>Empty book saved from Pixum Fotowelt <input name="file" type="file" accept=".mcfx" required></label>
+    <p>In Fotowelt, pick the size, paper and number of pages, then save the empty book as .mcfx. Those choices cannot be changed here.</p>
+    <button class="primary">Create album</button>
+  </form>
+</main>
+
+<div id="editor" hidden>
+  <header>
+    <button id="back">Albums</button>
+    <input id="title" aria-label="Album name" maxlength="200">
+    <span id="status" role="status"></span>
+    <button id="undo" title="Ctrl+Z">Undo</button>
+    <button id="redo" title="Ctrl+Shift+Z">Redo</button>
+    <button id="autofill">Fill empty pages</button>
+    <button id="export" class="primary">Export for Pixum</button>
+  </header>
+  <aside id="tray">
+    <button id="pick">Add photos from Noodle</button>
+    <label class="check"><input type="checkbox" id="unused"> Only unused</label>
+    <div id="photos"></div>
+  </aside>
+  <section id="work">
+    <div id="tools">
+      <button id="add-text">Text</button>
+      <button id="add-shape">Colour block</button>
+      <button id="add-frame">Empty frame</button>
+      <label>Layout for <select id="side"><option value="left">left page</option><option value="right">right page</option><option value="both">both pages</option></select></label>
+      <select id="layout" aria-label="Layout"></select>
+      <label class="check"><input type="checkbox" id="snap" checked> Snap</label>
+      <label>Zoom <input type="range" id="zoom" min="0.5" max="3" step="0.1" value="1"></label>
+    </div>
+    <div id="stage" tabindex="0" aria-label="Page editor"><div id="canvas"></div></div>
+    <nav id="strip" aria-label="Pages"></nav>
+  </section>
+  <aside id="panel"></aside>
+</div>
+
+<dialog id="picker">
+  <header>
+    <select id="album" aria-label="Noodle album"></select>
+    <button id="all">Select all shown</button>
+    <span id="count"></span>
+    <button id="cancel">Cancel</button>
+    <button id="take" class="primary">Add photos</button>
+  </header>
+  <div id="choices"></div>
+  <button id="more">Show more</button>
+</dialog>
+
+<dialog id="exporting">
+  <h2>Export for Pixum</h2>
+  <p id="progress"></p>
+  <ul id="warnings"></ul>
+  <a id="download" class="primary" hidden>Download .mcfx</a>
+  <button id="close">Close</button>
+</dialog>
+<div id="toast" role="alert" hidden></div>
+</body>
+</html>

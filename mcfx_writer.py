@@ -154,8 +154,11 @@ class Album:
         return self.photos[path]
 
     def add_photo(self, page, path, x, y, width, height, focus=(0.5, 0.5), rotation=0,
-                  zoom=1, z=None, **decoration):
-        """Fill the box (mm) with the photo. `focus` picks which part survives the crop."""
+                  zoom=1, z=None, enhance=True, **decoration):
+        """Fill the box (mm) with the photo. `focus` picks which part survives the crop.
+
+        `enhance` lets Pixum's own automatic photo correction work on it.
+        """
         with Image.open(path) as image:
             if image.format not in ('JPEG', 'PNG'):
                 raise ValueError(f'{path}: use JPEG or PNG, not {image.format}')
@@ -166,7 +169,8 @@ class Album:
         self._decorate(area, **decoration)
         scale = max(w / px, h / py) * max(1, zoom)
         name = self._store(path)
-        image = etree.SubElement(area, 'image', filename=f'safecontainer:/{name}', useABK='1')
+        image = etree.SubElement(area, 'image', filename=f'safecontainer:/{name}',
+                                 useABK='1' if enhance else '0')
         etree.SubElement(image, 'cutout', left=_num(min(0, (w - px * scale) * focus[0])),
                          scale=_num(scale), top=_num(min(0, (h - py * scale) * focus[1])))
         etree.SubElement(image, 'quality', noise='100', sharpness='100', texture='100')

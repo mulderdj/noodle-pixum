@@ -1,3 +1,5 @@
+import { SLIDERS, combine, filter, tidy } from './adjust.js';
+
 const $ = (id) => document.getElementById(id);
 const el = (tag, props = {}, ...kids) => {
   const node = document.createElement(tag);
@@ -63,6 +65,8 @@ $('create').onsubmit = guarded(async (event) => {
 const open = guarded(async (id) => {
   project = await api(`projects/${id}`);
   key = '0'; selected.clear(); cropping = null; past = []; future = []; dirty = false;
+  // Wait a moment for Noodle's latest versions, so that pictures are not loaded twice.
+  await Promise.race([checkPhotos(), new Promise((done) => setTimeout(done, 1500))]);
   snapshot = state();
   $('home').hidden = true;
   $('editor').hidden = false;
@@ -73,7 +77,7 @@ const open = guarded(async (id) => {
 $('back').onclick = guarded(async () => { await flush(); showHome(); });
 
 /* ---------- State, undo, autosave ---------- */
-const state = () => JSON.stringify({ name: project.name, photos: project.photos, spreads: project.spreads });
+const state = () => JSON.stringify({ name: project.name, photos: project.photos, spreads: project.spreads, adjust: project.adjust || null });
 const spread = () => project.spreads[key];
 const items = () => spread().items;
 const chosen = () => items().filter((i) => selected.has(i.id));
@@ -117,7 +121,7 @@ async function flush() {
     dirty = false;
     saving = api(`projects/${project.id}`, {
       method: 'PUT', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ rev: project.rev, name: project.name, photos: project.photos, spreads: project.spreads }),
+      body: JSON.stringify({ rev: project.rev, ...JSON.parse(state()) }),
     });
     try {
       project.rev = (await saving).rev;
@@ -142,7 +146,32 @@ const makeText = (box) => ({ id: uid(), type: 'text', text: 'Your text', font: '
 const makeShape = (box) => ({ id: uid(), type: 'shape', color: '#c9d8d2', r: 0, ...look, ...box });
 const artwork = (asset) => project.art.find((a) => a.id === asset);
 const info = (asset) => project.photos.find((p) => p.id === asset) || artwork(asset);
-const source = (asset, size) => (artwork(asset) ? `api/projects/${project.id}/art/${asset}?size=${size}` : `api/image/${asset}?size=${size}`);
+const source = (asset, size) => (artwork(asset) ? `api/projects/${project.id}/art/${asset}?size=${size}` : `api/image/${asset}?size=${size}&v=${versions.get(asset) || ''}`);
+/* Changes made in Noodle give a photo a new version, and so a new address. */
+const versions = new Map();
+let checking = false;
+async function checkPhotos() {
+  const mine = project;
+  if (checking || !mine.photos.length) return;
+  checking = true;
+  try {
+    const facts = await api('photos/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mine.photos.map((p) => p.id)) });
+    let changed = false, resized = false;
+    if (mine !== project) return;
+    for (const p of mine.photos) {
+      const now = facts[p.id];
+      if (!now) continue;
+      if (versions.get(p.id) !== now.version) { versions.set(p.id, now.version); changed = true; }
+      if (now.w && now.h && (now.w !== p.w || now.h !== p.h)) { p.w = now.w; p.h = now.h; resized = true; }
+    }
+    if ($('editor').hidden || !(changed || resized)) return;
+    if (resized) { snapshot = state(); touch(); }
+    drawAll();
+  } catch { /* Noodle is unreachable: keep showing what we have. */ } finally { checking = false; }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && project && !$('editor').hidden) checkPhotos(); });
+/* A photo's own adjustment plus the whole book's, as a CSS filter. Artwork only has its own. */
+const tuned = (i, long) => filter(combine(i.adjust, artwork(i.asset) ? null : project.adjust), long);
 const aspect = (asset) => { const p = info(asset); return p?.w && p?.h ? p.w / p.h : 1.5; };
 const dpi = (i) => { const p = info(i.asset); return p?.w ? 25.4 * Math.min(p.w / i.w, p.h / i.h) / i.zoom : null; };
 /* Size of the full photo behind its frame, in mm. */
@@ -153,7 +182,7 @@ const backdrop = (k, side) => ({ ...area(k, side), ...project.spreads[k].backgro
 function setBackdrop(i, side) {
   const { images } = spread().background;
   if (side === 'both') { delete images.left; delete images.right; } else delete images.both;
-  images[side] = { asset: i.asset, fx: i.fx, fy: i.fy, zoom: 1, opacity: i.opacity };
+  images[side] = { asset: i.asset, fx: i.fx, fy: i.fy, zoom: 1, opacity: i.opacity, adjust: i.adjust };
   spread().items = items().filter((n) => n !== i);
   selected.clear(); cropping = null;
   commit();
@@ -182,7 +211,7 @@ function drawItem(i, s, size) {
   else {
     const full = cover(i);
     clip.append(el('img', { src: source(i.asset, size), alt: info(i.asset)?.name || '', draggable: false, style: {
-      width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px` },
+      width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px`, filter: tuned(i, Math.max(full.w, full.h) * s) },
     onload() {
       const p = info(i.asset), real = this.naturalWidth / this.naturalHeight;
       // Trust the picture over missing or unrotated metadata.
@@ -208,7 +237,7 @@ function drawSheet(k, s, size) {
     const i = backdrop(k, side), full = cover(i);
     sheet.append(el('div', { className: 'ground', style: { left: `${i.x * s}px`, width: `${i.w * s}px`, opacity: i.opacity, overflow: 'hidden' } },
       el('img', { src: source(i.asset, size), alt: '', draggable: false, style: {
-        width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px` } })));
+        width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px`, filter: tuned(i, Math.max(full.w, full.h) * s) } })));
   }
   sheet.append(...list.map((i) => drawItem(i, s, size)));
   for (const side of ['left', 'right']) {
@@ -220,6 +249,7 @@ function drawSheet(k, s, size) {
 /* ---------- Canvas ---------- */
 let sheet, overlay;
 function draw() {
+  if (tidy()) stripCache.clear();
   const stage = $('stage'), { w, h } = sheetSize();
   const fit = Math.min((stage.clientWidth - 76) / w, (stage.clientHeight - 76) / h);
   scale = Math.max(0.5, fit) * Number($('zoom').value);
@@ -436,7 +466,7 @@ function centre(w, h) {
 function add(item) { items().push(item); selected = new Set([item.id]); cropping = null; commit(); }
 function placePhoto(asset, at, target) {
   if (target?.type === 'photo') {
-    Object.assign(target, { asset, fx: 0.5, fy: 0.5, zoom: 1 });
+    Object.assign(target, { asset, fx: 0.5, fy: 0.5, zoom: 1, adjust: null });
     selected = new Set([target.id]);
     return commit();
   }
@@ -598,11 +628,37 @@ function drawPanel() {
       row(...['top', 'middle', 'bottom'].map((a) => button(a, () => align(a)))));
     if (list.length > 2) parts.push(row(button('Space across', () => distribute('x', 'r', 'x')), button('Space down', () => distribute('y', 'b', 'y'))));
   }
+  const photos = list.filter((i) => i.type === 'photo' && i.asset);
+  if (list.length > 1 && photos.length) parts.push(adjustPanel(`Adjust ${photos.length} photo${photos.length > 1 ? 's' : ''}`, photos));
   parts.push(el('h3', { textContent: 'Order' }),
     row(button('To front', () => restack('front')), button('Forward', () => restack('up'))),
     row(button('To back', () => restack('back')), button('Backward', () => restack('down'))),
     row(button('Duplicate', () => paste(list), 'Ctrl+D'), button('Delete', remove, 'Delete')));
   panel.replaceChildren(...parts);
+}
+let adjustOpen = false, copied = null;
+const SHOWN = { exposure: 'Exposure', contrast: 'Contrast', shadows: 'Shadows', highlights: 'Highlights', warmth: 'Warmth', saturation: 'Saturation', sharpness: 'Sharpness' };
+/* Sliders that change `adjust` of every target. They start from the first one. */
+function adjustPanel(title, targets, hint) {
+  const now = targets[0].adjust || {}, changed = targets.some((t) => t.adjust);
+  const set = (name, v) => { for (const t of targets) t.adjust = combine({ ...t.adjust, [name]: v }); };
+  const store = (adjust) => { for (const t of targets) t.adjust = combine(clone(adjust)); commit(); };
+  const slider = (name) => {
+    const shown = el('output', { textContent: now[name] || 0 });
+    const input = el('input', { type: 'range', min: name === 'sharpness' ? 0 : -100, max: 100, value: now[name] || 0, title: 'Double-click to reset',
+      oninput: () => { shown.textContent = input.value; set(name, input.valueAsNumber); draw(); },
+      onchange: () => { set(name, input.valueAsNumber); commit(); },
+      ondblclick: () => { set(name, 0); commit(); } });
+    return el('label', {}, el('span', {}, SHOWN[name], shown), input);
+  };
+  const paste = button('Paste', () => store(copied)), reset = button('Reset', () => store(null));
+  paste.disabled = !copied; reset.disabled = !changed;
+  const node = el('details', { className: 'adjust', open: adjustOpen, ontoggle: () => { adjustOpen = node.open; } },
+    el('summary', { textContent: changed ? `${title} (changed)` : title }),
+    ...(hint ? [el('p', { textContent: hint })] : []), ...SLIDERS.map(slider),
+    field('Black and white', 'checkbox', !!now.bw, (v) => set('bw', v)),
+    row(button('Copy', () => { copied = clone(targets[0].adjust || {}); drawPanel(); }), paste, reset));
+  return node;
 }
 function about(art) {
   const made = [art.name, art.by && `by ${art.by}`, art.license].filter(Boolean).join(', ');
@@ -636,8 +692,8 @@ function itemPanel(i) {
         field('Move across', 'range', i.fx, (v) => { i.fx = v; }, { min: 0, max: 1, step: 0.01 }),
         field('Move down', 'range', i.fy, (v) => { i.fy = v; }, { min: 0, max: 1, step: 0.01 }),
         row(button('Show whole photo', () => { const h = round(i.w / aspect(i.asset)); i.y = round(i.y + (i.h - h) / 2); i.h = h; i.zoom = 1; commit(); }),
-          button('Empty the frame', () => { i.asset = null; commit(); })),
-        el('h3', { textContent: 'Use as background' }), row(...(key === 'cover' ? [button('Whole cover', () => setBackdrop(i, 'both'))]
+          button('Empty the frame', () => { i.asset = null; i.adjust = null; commit(); })),
+        adjustPanel('Adjust', [i]), el('h3', { textContent: 'Use as background' }), row(...(key === 'cover' ? [button('Whole cover', () => setBackdrop(i, 'both'))]
           : [...['left', 'right'].filter((s) => hasSide(key, s)).map((s) => button(s === 'left' ? 'Left page' : 'Right page', () => setBackdrop(i, s))),
             ...(hasSide(key, 'left') && hasSide(key, 'right') ? [button('Both pages', () => setBackdrop(i, 'both'))] : [])])));
     } else parts.push(el('p', { textContent: 'Drop a photo here, or click one at the left.' }));
@@ -676,16 +732,17 @@ function pagePanel() {
     parts.push(el('h3', { textContent: side === 'both' ? 'Background image' : `${side === 'left' ? 'Left' : 'Right'} background image` }));
     if (art) parts.push(about(art));
     if (sharp && sharp < 150) parts.push(el('p', { className: 'warn', textContent: `${Math.round(sharp)} dpi: may look blurry in print` }));
-    parts.push(slide('Strength', 'opacity', 0, 1), slide('Zoom', 'zoom', 1, 5), slide('Move across', 'fx', 0, 1), slide('Move down', 'fy', 0, 1),
+    parts.push(slide('Strength', 'opacity', 0, 1), slide('Zoom', 'zoom', 1, 5), slide('Move across', 'fx', 0, 1), slide('Move down', 'fy', 0, 1), adjustPanel('Adjust', [image]),
       row(button('Make it movable', () => {
         const { x, y, w, h } = area(key, side);
         delete ground.images[side];
-        const item = { ...makePhoto(image.asset, { x, y, w, h }), fx: image.fx, fy: image.fy, zoom: image.zoom, opacity: image.opacity };
+        const item = { ...makePhoto(image.asset, { x, y, w, h }), fx: image.fx, fy: image.fy, zoom: image.zoom, opacity: image.opacity, adjust: image.adjust };
         items().unshift(item);
         selected = new Set([item.id]);
         commit();
       }), button('Remove', () => { delete ground.images[side]; commit(); })));
   }
+  parts.push(adjustPanel('Adjust all photos', [project], 'For every photo in the book, on top of its own changes. Artwork stays as it is.'));
   const full = (k) => project.spreads[k] && k !== 'cover' && hasSide(k, 'left') && hasSide(k, 'right');
   const before = String(Number(key) - 2), after = String(Number(key) + 2);
   if (full(key)) {
@@ -726,7 +783,7 @@ $('tab-art').onclick = () => showTab('art');
 function drawTray() {
   const used = usage(), only = $('unused').checked;
   const list = tab === 'art' ? project.art : project.photos;
-  const now = JSON.stringify([only, tab, project.id, list.map((p) => [p.id, used.get(p.id)])]);
+  const now = JSON.stringify([only, tab, project.id, list.map((p) => [p.id, used.get(p.id), versions.get(p.id)])]);
   if (now === trayState) return;
   trayState = now;
   $('photos').replaceChildren(...list.filter((p) => !only || !used.get(p.id)).map((p) => {
@@ -746,7 +803,8 @@ const stripCache = new Map();
 function drawStrip() {
   const order = ['cover', ...Object.keys(project.spreads).filter((k) => k !== 'cover').sort((a, b) => a - b)];
   const nodes = order.map((k) => {
-    const now = project.id + JSON.stringify(project.spreads[k]) + k;
+    const spread = project.spreads[k], uses = [...spread.items, ...Object.values(spread.background.images)];
+    const now = JSON.stringify([project.id, spread, k, project.adjust, uses.map((i) => versions.get(i.asset))]);
     let node = stripCache.get(k);
     if (node?.now !== now) {
       node = el('button', { onclick: () => { key = k; selected.clear(); cropping = null; $('side').value = hasSide(k, 'left') ? 'left' : 'right'; drawAll(); } },
@@ -804,6 +862,7 @@ async function loadPhotos(page) {
   const reply = await api(`photos?page=${page}${album ? `&album=${album}` : ''}`);
   if (mine !== turn) return;
   next = reply.next;
+  for (const p of reply.items) { versions.set(p.id, p.version); delete p.version; }
   found.push(...reply.items);
   $('choices').append(...reply.items.map((p) => {
     const node = thumb(p, () => { marked.delete(p.id) || marked.add(p.id); node.classList.toggle('on', marked.has(p.id)); drawChoices(); }, info(p.id) ? 'added' : '');

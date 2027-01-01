@@ -1,9 +1,11 @@
 """Turn an editor project plus downloaded photos into an .mcfx file."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
 
+import adjust
 from mcfx_writer import Album
 
 register_heif_opener()
@@ -44,8 +46,38 @@ def _look(item):
             'opacity': item['opacity'], 'shadow': item['shadow']}
 
 
-def build(template, project, photos, folder, output):
-    """`photos` maps asset id -> printable file. Returns a list of warnings."""
+def _prints(project, photos, artwork, folder):
+    """Make adjusted copies. Returns a function giving the file and its adjustment (or None)."""
+    def wanted(use):
+        whole_book = None if use['asset'] in artwork else project.get('adjust')
+        return adjust.combine(use.get('adjust'), whole_book)
+
+    jobs = {}
+    for spread in project['spreads'].values():
+        for use in [*spread['items'], *spread['background'].get('images', {}).values()]:
+            change = wanted(use) if use.get('asset') in photos else None
+            if change:
+                jobs[use['asset'], tuple(change.values())] = change
+    with ThreadPoolExecutor(2) as pool:  # two full-size photos in memory at a time
+        made = dict(zip(jobs, pool.map(
+            lambda job: adjust.apply(photos[job[1][0][0]], job[1][1],
+                                     folder / f'{job[1][0][0]}_adjusted{job[0]}'),
+            enumerate(jobs.items()))))
+
+    def pick(use):
+        change = wanted(use)
+        if not change:
+            return photos[use['asset']], None
+        return made[use['asset'], tuple(change.values())], change
+    return pick
+
+
+def build(template, project, photos, folder, output, artwork=()):
+    """`photos` maps asset id -> printable file; `artwork` holds the ids that are not photos.
+
+    Returns a list of warnings.
+    """
+    pick = _prints(project, photos, artwork, folder)
     album = Album(template)
     warnings = []
     page_width, page_height = album.page_size(1)
@@ -74,7 +106,8 @@ def build(template, project, photos, folder, output):
                 warnings.append(f'{label}: a background image is missing')
                 continue
             x, width, height = places[side]
-            dpi = album.add_photo(page, photos[image['asset']], x, 0, width, height,
+            path, change = pick(image)
+            dpi = album.add_photo(page, path, x, 0, width, height, enhance=not change,
                                   focus=(image['fx'], image['fy']), zoom=image['zoom'],
                                   opacity=image['opacity'], z=z)
             z += 1
@@ -103,7 +136,8 @@ def build(template, project, photos, folder, output):
             elif item['asset'] not in photos:
                 warnings.append(f'{label}: a photo could not be downloaded and is missing')
             else:
-                dpi = album.add_photo(page, photos[item['asset']], *box,
+                path, change = pick(item)
+                dpi = album.add_photo(page, path, *box, enhance=not change,
                                       focus=(item['fx'], item['fy']), zoom=item['zoom'],
                                       rotation=rotation, z=order, **_look(item))
                 if dpi < LOW_DPI:

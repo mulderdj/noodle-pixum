@@ -34,6 +34,11 @@ def noodle(request):
     if path.endswith('/original'):
         body = {JPEG: picture('JPEG'), HEIC: picture('HEIF')}.get(path.split('/')[3], b'raw data')
         return httpx.Response(200, content=body)
+    if path == f'/api/assets/{JPEG}':
+        return httpx.Response(200, json={'id': JPEG, 'width': 300, 'height': 200,
+                                         'updatedAt': 'now', 'thumbhash': 'x'})
+    if path == f'/api/assets/{RAW}':
+        return httpx.Response(400)
     return httpx.Response(200, content=picture('JPEG', (600, 400)),
                           headers={'content-type': 'image/jpeg'})
 
@@ -121,6 +126,45 @@ def test_artwork_as_background(client, project):
     assert backdrop.find('position').get('width') == page.find('bundlesize').get('width')
     assert backdrop.find('decoration').get('alpha') == '0.4'
     assert paper['id'] in backdrop.find('image').get('filename')
+
+
+def test_adjustments_reach_the_print_file(client, project):
+    url = f'/api/projects/{project["id"]}'
+    paper = client.post(f'{url}/art', content=picture('PNG')).json()['id']
+    project['adjust'] = {'exposure': 40}
+    project['spreads']['2'] = {
+        'background': {'images': {'left': {'asset': JPEG, 'adjust': {'bw': True}}}},
+        'items': [item('photo', asset=JPEG), item('photo', asset=JPEG, x=110),
+                  item('photo', asset=JPEG, adjust={'contrast': 30}), item('photo', asset=paper),
+                  item('photo', asset=paper, adjust={'warmth': 30})]}
+    assert client.put(url, json=project).status_code == 200
+    assert client.get(url).json()['adjust']['exposure'] == 40
+    client.post(f'{url}/export')
+    while (job := client.get(f'{url}/export').json())['state'] == 'running':
+        time.sleep(.05)
+    assert job['state'] == 'ready', job
+    with sqlite3.connect(server.DATA / 'projects' / project['id'] / 'export.mcfx') as db:
+        files = dict(db.execute('SELECT Filename, Data FROM Files'))
+    data = files['data.mcf']
+    root = etree.fromstring(data[:data.index(END_TAG) + len(END_TAG)])
+    page = next(p for p in root.iter('page') if p.get('pagenr') == '2')
+    images = list(page.iter('image'))
+    names = [i.get('filename').removeprefix('safecontainer:/') for i in images]
+    assert names[1] == names[2] and len(set(names)) == 5  # equal prints are stored once
+    assert [i.get('useABK') for i in images] == ['0', '0', '0', '0', '1', '0']
+    grey = Image.open(io.BytesIO(files[names[0]])).getpixel((50, 50))
+    assert max(grey) - min(grey) <= 2
+    assert Image.open(io.BytesIO(files[names[1]])).getpixel((50, 50))[2] > 140
+
+
+def test_rejects_wild_adjustments(client, project):
+    project['adjust'] = {'exposure': 1000}
+    assert client.put(f'/api/projects/{project["id"]}', json=project).status_code == 422
+
+
+def test_photos_are_checked_for_changes(client):
+    facts = client.post('/api/photos/check', json=[JPEG, RAW]).json()
+    assert list(facts) == [JPEG] and facts[JPEG]['w'] == 300 and len(facts[JPEG]['version']) == 12
 
 
 def test_photos_are_listed(client):

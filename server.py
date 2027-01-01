@@ -1,6 +1,7 @@
 """Album maker for Noodle Gallery / Immich: design freely, export a Pixum .mcfx."""
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import re
@@ -40,6 +41,20 @@ Size = Annotated[float, Field(ge=1, le=2000, allow_inf_nan=False)]
 Unit = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 
 
+Amount = Annotated[float, Field(ge=-100, le=100, allow_inf_nan=False)]
+
+
+class Adjust(BaseModel):
+    exposure: Amount = 0
+    contrast: Amount = 0
+    shadows: Amount = 0
+    highlights: Amount = 0
+    warmth: Amount = 0
+    saturation: Amount = 0
+    sharpness: Annotated[float, Field(ge=0, le=100)] = 0
+    bw: bool = False
+
+
 class Item(BaseModel):
     id: str = Field(max_length=40)
     type: Literal['photo', 'text', 'shape']
@@ -57,6 +72,7 @@ class Item(BaseModel):
     radius: Annotated[float, Field(ge=0, le=500)] = 0
     opacity: Unit = 1
     shadow: bool = False
+    adjust: Adjust | None = None
     text: str = Field('', max_length=20000)
     font: str = Field('Arial', pattern=r'^[\w .-]{1,60}$')
     size: Annotated[int, Field(ge=4, le=400)] = 14
@@ -73,6 +89,7 @@ class Backdrop(BaseModel):
     fy: Unit = 0.5
     zoom: Annotated[float, Field(ge=1, le=10)] = 1
     opacity: Unit = 1
+    adjust: Adjust | None = None
 
 
 class Background(BaseModel):
@@ -98,6 +115,7 @@ class Design(BaseModel):
     rev: int
     name: str = Field(min_length=1, max_length=200)
     photos: list[Photo] = Field([], max_length=10000)
+    adjust: Adjust | None = None  # for every photo in the book
     spreads: dict[Annotated[str, Field(pattern=r'^(cover|\d{1,3})$')], Spread]
 
 
@@ -145,6 +163,30 @@ async def albums():
     return [{'id': a['id'], 'name': a['albumName'], 'count': a['assetCount']} for a in found]
 
 
+def _facts(asset):
+    """Size, and a mark that changes whenever the photo is edited in Noodle."""
+    exif = asset.get('exifInfo') or {}
+    mark = f'{asset.get("updatedAt")} {asset.get("thumbhash")}'
+    return {'w': asset.get('width') or exif.get('exifImageWidth'),
+            'h': asset.get('height') or exif.get('exifImageHeight'),
+            'version': hashlib.sha256(mark.encode()).hexdigest()[:12]}
+
+
+@app.post('/api/photos/check')
+async def check_photos(ids: Annotated[list[uuid.UUID], Field(max_length=10000)]):
+    """Current facts of photos already in an album; deleted photos are left out."""
+    limit, facts = asyncio.Semaphore(8), {}
+
+    async def one(asset):
+        async with limit:
+            try:
+                facts[str(asset)] = _facts((await ask('GET', f'/assets/{asset}')).json())
+            except HTTPException:
+                pass
+    await asyncio.gather(*map(one, ids))
+    return facts
+
+
 @app.get('/api/photos')
 async def photos(album: uuid.UUID | None = None, page: int = 1):
     """One page of an album (oldest first), or of the whole library (newest first)."""
@@ -155,22 +197,20 @@ async def photos(album: uuid.UUID | None = None, page: int = 1):
     found = (await ask('POST', '/search/metadata', json=query)).json()['assets']
     items = []
     for asset in found['items']:
-        exif = asset.get('exifInfo') or {}
-        items.append({'id': asset['id'], 'name': asset['originalFileName'],
-                      'w': asset.get('width') or exif.get('exifImageWidth'),
-                      'h': asset.get('height') or exif.get('exifImageHeight'),
+        items.append({'id': asset['id'], 'name': asset['originalFileName'], **_facts(asset),
                       'taken': asset.get('localDateTime') or ''})
     return {'items': items, 'next': int(found['nextPage']) if found.get('nextPage') else None}
 
 
 @app.get('/api/image/{asset}')
-async def image(asset: uuid.UUID, size: Literal['thumbnail', 'preview'] = 'thumbnail'):
+async def image(asset: uuid.UUID, size: Literal['thumbnail', 'preview'] = 'thumbnail',
+                v: str = ''):
     reply = await ask('GET', f'/assets/{asset}/thumbnail', params={'size': size, 'edited': 'true'})
     kind = reply.headers.get('content-type', '')
     if not kind.startswith('image/') or 'svg' in kind:
         raise HTTPException(502, 'Not an image')
-    return Response(reply.content, media_type=kind,
-                    headers={'Cache-Control': 'private, max-age=86400'})
+    return Response(reply.content, media_type=kind, headers={
+        'Cache-Control': 'private, max-age=86400' if v else 'private, no-cache'})
 
 
 def folder_of(project: uuid.UUID):
@@ -365,7 +405,7 @@ async def run_export(job, folder):
 
             await asyncio.gather(*map(one, wanted))
             job['warnings'] += await asyncio.to_thread(
-                build, folder / 'template.mcfx', data, files, temp, folder / 'export.mcfx')
+                build, folder / 'template.mcfx', data, files, temp, folder / 'export.mcfx', art)
         for image in art.values():
             if image['credit']:
                 job['warnings'].append(

@@ -11,6 +11,7 @@ import sqlite3
 import tempfile
 import time
 import uuid
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -224,6 +225,15 @@ def load(folder):
     return json.loads((folder / 'project.json').read_text(encoding='utf-8'))
 
 
+@lru_cache(256)
+def product_of(folder):
+    """Read from the template, which never changes, so that older albums have it too."""
+    try:
+        return Album(folder / 'template.mcfx').product
+    except (ValueError, sqlite3.Error, etree.XMLSyntaxError):
+        return ''
+
+
 def store(folder, data):
     partial = folder / 'project.json.part'
     partial.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
@@ -234,7 +244,8 @@ def store(folder, data):
 def projects():
     found = [load(p.parent) for p in (DATA / 'projects').glob('*/project.json')]
     found.sort(key=lambda p: p['saved'], reverse=True)
-    return [{'id': p['id'], 'name': p['name'], 'saved': p['saved'], 'book': p['book']}
+    return [{'id': p['id'], 'name': p['name'], 'saved': p['saved'], 'book': p['book'],
+             'product': product_of(DATA / 'projects' / p['id'])}
             for p in found]
 
 
@@ -279,7 +290,7 @@ def read(project: uuid.UUID):
     data = load(folder)
     for spread in data['spreads'].values():  # albums from before background images
         spread['background'].setdefault('images', {})
-    return {**data, 'art': artwork.listing(folder / 'art')}
+    return {**data, 'art': artwork.listing(folder / 'art'), 'product': product_of(folder)}
 
 
 @app.put('/api/projects/{project}')

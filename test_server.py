@@ -167,6 +167,15 @@ def test_photos_are_checked_for_changes(client):
     assert list(facts) == [JPEG] and facts[JPEG]['w'] == 300 and len(facts[JPEG]['version']) == 12
 
 
+def test_product_is_shown(client, project):
+    with sqlite3.connect(TEMPLATE) as db:
+        data = db.execute("SELECT Data FROM Files WHERE Filename='data.mcf'").fetchone()[0]
+    code = etree.fromstring(data[:data.index(END_TAG) + len(END_TAG)]).get('productname')
+    shown = client.get(f'/api/projects/{project["id"]}').json()['product']
+    assert code in shown and '%' not in shown
+    assert client.get('/api/projects').json()[0]['product'] == shown
+
+
 def test_photos_are_listed(client):
     reply = client.get('/api/photos', params={'album': str(uuid.uuid4())}).json()
     assert reply['next'] == 2 and reply['items'][0]['w'] == 3000

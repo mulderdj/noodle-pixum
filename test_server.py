@@ -99,6 +99,30 @@ def test_design_survives_save_and_export(client, project):
         assert Image.open(io.BytesIO(body)).format in ('JPEG', 'PNG')
 
 
+def test_artwork_as_background(client, project):
+    url = f'/api/projects/{project["id"]}'
+    paper = client.post(f'{url}/art', params={'name': 'Paper'}, content=picture('PNG')).json()
+    assert client.get(f'{url}/art/{paper["id"]}').headers['content-type'] == 'image/webp'
+    assert client.get(url).json()['art'] == [paper]
+    image = {'asset': paper['id'], 'opacity': .4}
+    project['spreads']['4'] = {'background': {'left': '#ffeecc', 'images': {'both': image}},
+                               'items': [item('photo', asset=JPEG)]}
+    project['spreads']['cover']['background']['images'] = {'both': {'asset': JPEG}}
+    assert client.put(url, json=project).status_code == 200
+    client.post(f'{url}/export')
+    while (job := client.get(f'{url}/export').json())['state'] == 'running':
+        time.sleep(.05)
+    assert job['state'] == 'ready', job
+    with sqlite3.connect(server.DATA / 'projects' / project['id'] / 'export.mcfx') as db:
+        data = db.execute("SELECT Data FROM Files WHERE Filename='data.mcf'").fetchone()[0]
+    root = etree.fromstring(data[:data.index(END_TAG) + len(END_TAG)])
+    page = next(p for p in root.iter('page') if p.get('pagenr') == '4')
+    color, backdrop, photo = page.findall('area')
+    assert backdrop.find('position').get('width') == page.find('bundlesize').get('width')
+    assert backdrop.find('decoration').get('alpha') == '0.4'
+    assert paper['id'] in backdrop.find('image').get('filename')
+
+
 def test_photos_are_listed(client):
     reply = client.get('/api/photos', params={'album': str(uuid.uuid4())}).json()
     assert reply['next'] == 2 and reply['items'][0]['w'] == 3000

@@ -20,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from lxml import etree
 from pydantic import BaseModel, Field
 
+import artwork
 from exporter import build, printable
 from mcfx_writer import Album
 
@@ -66,9 +67,18 @@ class Item(BaseModel):
     italic: bool = False
 
 
+class Backdrop(BaseModel):
+    asset: uuid.UUID
+    fx: Unit = 0.5
+    fy: Unit = 0.5
+    zoom: Annotated[float, Field(ge=1, le=10)] = 1
+    opacity: Unit = 1
+
+
 class Background(BaseModel):
     left: Color | None = None
     right: Color | None = None
+    images: dict[Literal['left', 'right', 'both'], Backdrop] = {}
 
 
 class Spread(BaseModel):
@@ -213,18 +223,23 @@ async def create(request: Request, name: Annotated[str, Field(min_length=1, max_
         data = {'id': project, 'name': name, 'rev': 1, 'saved': time.time(), 'photos': [],
                 'book': {'pages': pages, 'width': width, 'height': height,
                          'coverWidth': cover_w, 'coverHeight': cover_h},
-                'spreads': {key: {'background': {'left': None, 'right': None}, 'items': []}
+                'spreads': {key: {'background': {'left': None, 'right': None, 'images': {}},
+                                  'items': []}
                             for key in ['cover', *map(str, range(0, pages + 1, 2))]}}
         store(folder, data)
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)
         raise
-    return data
+    return {**data, 'art': []}
 
 
 @app.get('/api/projects/{project}')
 def read(project: uuid.UUID):
-    return load(folder_of(project))
+    folder = folder_of(project)
+    data = load(folder)
+    for spread in data['spreads'].values():  # albums from before background images
+        spread['background'].setdefault('images', {})
+    return {**data, 'art': artwork.listing(folder / 'art')}
 
 
 @app.put('/api/projects/{project}')
@@ -245,6 +260,61 @@ async def save(project: uuid.UUID, design: Design):
 def delete(project: uuid.UUID):
     shutil.rmtree(folder_of(project))
     return {}
+
+
+Query = Annotated[str, Field(min_length=1, max_length=200)]
+Source = Literal['commons', 'openverse']
+
+
+@app.get('/api/settings')
+def settings():
+    return {'openverse': bool(artwork.OPENVERSE_ID and artwork.OPENVERSE_SECRET)}
+
+
+@app.get('/api/artwork')
+async def find_artwork(q: Query, source: Source = 'commons',
+                       page: Annotated[int, Field(ge=1, le=100)] = 1,
+                       kind: Literal['all', 'clipart', 'photo'] = 'all', credit: bool = False):
+    search = artwork.search_commons if source == 'commons' else artwork.search_openverse
+    return await search(q, kind, credit, page)
+
+
+@app.get('/api/artwork/{source}/{key}')
+async def artwork_thumbnail(source: Source, key: str):
+    data, kind = await artwork.thumbnail(source, key)
+    return Response(data, media_type=kind, headers={'Cache-Control': 'private, max-age=86400'})
+
+
+@app.post('/api/projects/{project}/art')
+async def upload_art(project: uuid.UUID, request: Request,
+                     name: Annotated[str, Field(max_length=300)] = ''):
+    folder, data = folder_of(project), bytearray()
+    async for chunk in request.stream():
+        data += chunk
+        if len(data) > artwork.MAX_BYTES:
+            raise HTTPException(413, 'That image file is too large')
+    facts = {'source': 'upload', 'name': name or 'Image', 'by': '', 'license': '',
+             'licenseUrl': '', 'page': '', 'credit': False}
+    return await asyncio.to_thread(artwork.keep, folder / 'art', bytes(data), facts)
+
+
+@app.post('/api/projects/{project}/art/{source}/{key}')
+async def add_art(project: uuid.UUID, source: Source, key: str):
+    folder, found = folder_of(project), artwork.known(source, key)
+    data, _ = await artwork.download(found['file'])
+    facts = {k: found[k] for k in
+             ('source', 'name', 'by', 'license', 'licenseUrl', 'page', 'credit')}
+    return await asyncio.to_thread(artwork.keep, folder / 'art', data, facts)
+
+
+@app.get('/api/projects/{project}/art/{key}')
+def show_art(project: uuid.UUID, key: uuid.UUID,
+             size: Literal['thumbnail', 'preview'] = 'thumbnail'):
+    path = folder_of(project) / 'art' / f'{key}.{size}.webp'
+    if not path.exists():
+        raise HTTPException(404, 'Image not found')
+    return FileResponse(path, media_type='image/webp',
+                        headers={'Cache-Control': 'private, max-age=31536000, immutable'})
 
 
 async def fetch(asset, folder, warnings):
@@ -275,11 +345,16 @@ async def fetch(asset, folder, warnings):
 async def run_export(job, folder):
     try:
         data = load(folder)
-        wanted = sorted({item['asset'] for spread in data['spreads'].values()
-                         for item in spread['items'] if item['type'] == 'photo' and item['asset']})
+        wanted = {item['asset'] for spread in data['spreads'].values()
+                  for item in spread['items'] if item['type'] == 'photo' and item['asset']}
+        wanted |= {image['asset'] for spread in data['spreads'].values()
+                   for image in spread['background'].get('images', {}).values()}
+        art = {r['id']: r for r in artwork.listing(folder / 'art') if r['id'] in wanted}
+        wanted -= set(art)
         job['total'] = len(wanted)
         with tempfile.TemporaryDirectory(dir=folder) as temp:
-            temp, files, limit = Path(temp), {}, asyncio.Semaphore(4)
+            temp, limit = Path(temp), asyncio.Semaphore(4)
+            files = {key: artwork.file_of(folder / 'art', key) for key in art}
 
             async def one(asset):
                 async with limit:
@@ -291,6 +366,11 @@ async def run_export(job, folder):
             await asyncio.gather(*map(one, wanted))
             job['warnings'] += await asyncio.to_thread(
                 build, folder / 'template.mcfx', data, files, temp, folder / 'export.mcfx')
+        for image in art.values():
+            if image['credit']:
+                job['warnings'].append(
+                    f'Name the maker somewhere in the book: “{image["name"]}” by '
+                    f'{image["by"] or "unknown"}, {image["license"]}, {image["page"]}')
         job['state'] = 'ready'
     except Exception as error:
         job.update(state='failed', error=f'{type(error).__name__}: {error}')

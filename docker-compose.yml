@@ -7,6 +7,9 @@ services:
       NOODLE_URL: ${NOODLE_URL}
       NOODLE_API_KEY: ${NOODLE_API_KEY}
       APP_PASSWORD: ${APP_PASSWORD:-}
+      OPENVERSE_ID: ${OPENVERSE_ID:-}
+      OPENVERSE_SECRET: ${OPENVERSE_SECRET:-}
+      ARTWORK_CONTACT: ${ARTWORK_CONTACT:-}
     ports:
       - ${LISTEN:-127.0.0.1}:8095:8095
     volumes:

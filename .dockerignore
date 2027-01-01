@@ -2,3 +2,4 @@
 .env
 data
 *.mcfx
+test_*.py

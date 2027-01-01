@@ -21,6 +21,10 @@ def printable(source, target_dir, stem):
             return target
         profile = image.info.get('icc_profile')
         fixed = ImageOps.exif_transpose(image)
+        if fixed.has_transparency_data:
+            target = target_dir / f'{stem}.png'
+            fixed.convert('RGBA').save(target, icc_profile=profile)
+            return target
         target = target_dir / f'{stem}.jpg'
         fixed.convert('RGB').save(target, quality=95, subsampling=0, icc_profile=profile)
         return target
@@ -59,6 +63,23 @@ def build(template, project, photos, folder, output):
                 album.add_photo(page, swatch(folder, color, width, height),
                                 x, 0, width, height, z=z)
                 z += 1
+        images = spread['background'].get('images', {})
+        places = {side: box for side, *box in halves}
+        places['both'] = (0, cover_width, cover_height) if cover \
+            else (0, 2 * page_width, page_height)
+        for side, image in images.items():
+            if side not in places:
+                continue
+            if image['asset'] not in photos:
+                warnings.append(f'{label}: a background image is missing')
+                continue
+            x, width, height = places[side]
+            dpi = album.add_photo(page, photos[image['asset']], x, 0, width, height,
+                                  focus=(image['fx'], image['fy']), zoom=image['zoom'],
+                                  opacity=image['opacity'], z=z)
+            z += 1
+            if dpi < LOW_DPI:
+                warnings.append(f'{label}: the background prints at only {dpi:.0f} dpi')
         items = spread['items']
         # Fotowelt itself numbers texts from 7000; do so too unless one lies under a photo.
         top_texts = len(items)

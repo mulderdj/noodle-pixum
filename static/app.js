@@ -140,11 +140,24 @@ const look = { borderWidth: 0, borderColor: '#ffffff', radius: 0, opacity: 1, sh
 const makePhoto = (asset, box) => ({ id: uid(), type: 'photo', asset, fx: 0.5, fy: 0.5, zoom: 1, r: 0, ...look, ...box });
 const makeText = (box) => ({ id: uid(), type: 'text', text: 'Your text', font: 'Arial', size: 18, color: '#000000', align: 'left', valign: 'top', bold: false, italic: false, r: 0, ...box });
 const makeShape = (box) => ({ id: uid(), type: 'shape', color: '#c9d8d2', r: 0, ...look, ...box });
-const info = (asset) => project.photos.find((p) => p.id === asset);
+const artwork = (asset) => project.art.find((a) => a.id === asset);
+const info = (asset) => project.photos.find((p) => p.id === asset) || artwork(asset);
+const source = (asset, size) => (artwork(asset) ? `api/projects/${project.id}/art/${asset}?size=${size}` : `api/image/${asset}?size=${size}`);
 const aspect = (asset) => { const p = info(asset); return p?.w && p?.h ? p.w / p.h : 1.5; };
 const dpi = (i) => { const p = info(i.asset); return p?.w ? 25.4 * Math.min(p.w / i.w, p.h / i.h) / i.zoom : null; };
 /* Size of the full photo behind its frame, in mm. */
 const cover = (i) => { const a = aspect(i.asset), w = Math.max(i.w, i.h * a) * i.zoom; return { w, h: w / a }; };
+
+/* A background image together with the box it fills. */
+const backdrop = (k, side) => ({ ...area(k, side), ...project.spreads[k].background.images[side] });
+function setBackdrop(i, side) {
+  const { images } = spread().background;
+  if (side === 'both') { delete images.left; delete images.right; } else delete images.both;
+  images[side] = { asset: i.asset, fx: i.fx, fy: i.fy, zoom: 1, opacity: i.opacity };
+  spread().items = items().filter((n) => n !== i);
+  selected.clear(); cropping = null;
+  commit();
+}
 
 function drawItem(i, s, size) {
   const node = el('div', { className: 'item', style: {
@@ -168,7 +181,7 @@ function drawItem(i, s, size) {
   else if (!i.asset) { node.classList.add('empty'); if (size === 'preview') clip.textContent = 'Drop a photo here'; }
   else {
     const full = cover(i);
-    clip.append(el('img', { src: `api/image/${i.asset}?size=${size}`, alt: info(i.asset)?.name || '', draggable: false, style: {
+    clip.append(el('img', { src: source(i.asset, size), alt: info(i.asset)?.name || '', draggable: false, style: {
       width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px` },
     onload() {
       const p = info(i.asset), real = this.naturalWidth / this.naturalHeight;
@@ -189,6 +202,13 @@ function drawSheet(k, s, size) {
   for (const side of k === 'cover' ? ['left'] : ['left', 'right']) {
     if (background[side]) sheet.append(el('div', { className: 'ground', style: {
       background: background[side], left: side === 'left' ? 0 : '50%', width: k === 'cover' ? '100%' : '50%' } }));
+  }
+  for (const side of ['left', 'right', 'both']) {
+    if (!background.images[side]) continue;
+    const i = backdrop(k, side), full = cover(i);
+    sheet.append(el('div', { className: 'ground', style: { left: `${i.x * s}px`, width: `${i.w * s}px`, opacity: i.opacity, overflow: 'hidden' } },
+      el('img', { src: source(i.asset, size), alt: '', draggable: false, style: {
+        width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px` } })));
   }
   sheet.append(...list.map((i) => drawItem(i, s, size)));
   for (const side of ['left', 'right']) {
@@ -584,6 +604,13 @@ function drawPanel() {
     row(button('Duplicate', () => paste(list), 'Ctrl+D'), button('Delete', remove, 'Delete')));
   panel.replaceChildren(...parts);
 }
+function about(art) {
+  const made = [art.name, art.by && `by ${art.by}`, art.license].filter(Boolean).join(', ');
+  const note = el('p', { textContent: `${made}. ` });
+  if (/^https?:/.test(art.page)) note.append(el('a', { href: art.page, target: '_blank', rel: 'noopener noreferrer', textContent: 'Source' }));
+  if (art.credit) note.append(el('strong', { textContent: ' Name the maker somewhere in the book.' }));
+  return note;
+}
 function itemPanel(i) {
   const num = (label, name, extra) => field(label, 'number', round(i[name]), (v) => { i[name] = v; }, { step: 0.5, ...extra });
   const parts = [];
@@ -599,7 +626,9 @@ function itemPanel(i) {
         field('Italic', 'checkbox', i.italic, (v) => { i.italic = v; })),
       el('p', { textContent: 'Use a font that Fotowelt also has. Line breaks can differ slightly, so check them there.' }));
   } else if (i.type === 'photo') {
-    parts.push(el('h3', { textContent: i.asset ? 'Photo' : 'Empty frame' }));
+    const art = artwork(i.asset);
+    parts.push(el('h3', { textContent: art ? 'Artwork' : i.asset ? 'Photo' : 'Empty frame' }));
+    if (art) parts.push(about(art));
     if (i.asset) {
       const sharp = dpi(i);
       if (sharp) parts.push(el('p', { className: sharp < 150 ? 'warn' : '', textContent: `${Math.round(sharp)} dpi${sharp < 150 ? ': may look blurry in print' : ''}` }));
@@ -607,7 +636,10 @@ function itemPanel(i) {
         field('Move across', 'range', i.fx, (v) => { i.fx = v; }, { min: 0, max: 1, step: 0.01 }),
         field('Move down', 'range', i.fy, (v) => { i.fy = v; }, { min: 0, max: 1, step: 0.01 }),
         row(button('Show whole photo', () => { const h = round(i.w / aspect(i.asset)); i.y = round(i.y + (i.h - h) / 2); i.h = h; i.zoom = 1; commit(); }),
-          button('Empty the frame', () => { i.asset = null; commit(); })));
+          button('Empty the frame', () => { i.asset = null; commit(); })),
+        el('h3', { textContent: 'Use as background' }), row(...(key === 'cover' ? [button('Whole cover', () => setBackdrop(i, 'both'))]
+          : [...['left', 'right'].filter((s) => hasSide(key, s)).map((s) => button(s === 'left' ? 'Left page' : 'Right page', () => setBackdrop(i, s))),
+            ...(hasSide(key, 'left') && hasSide(key, 'right') ? [button('Both pages', () => setBackdrop(i, 'both'))] : [])])));
     } else parts.push(el('p', { textContent: 'Drop a photo here, or click one at the left.' }));
   } else parts.push(el('h3', { textContent: 'Colour block' }), field('Colour', 'color', i.color, (v) => { i.color = v; }));
   parts.push(el('h3', { textContent: 'Position (mm)' }),
@@ -636,6 +668,24 @@ function pagePanel() {
     parts.push(field(name, 'color', ground[side] || '#ffffff', (v) => { ground[side] = v; }));
     if (ground[side]) parts.push(button('Clear colour', () => { ground[side] = null; commit(); }));
   }
+  for (const side of ['left', 'right', 'both']) {
+    const image = ground.images[side];
+    if (!image) continue;
+    const art = artwork(image.asset), sharp = dpi(backdrop(key, side));
+    const slide = (name, prop, min, max) => field(name, 'range', image[prop], (v) => { image[prop] = v; }, { min, max, step: 0.01 });
+    parts.push(el('h3', { textContent: side === 'both' ? 'Background image' : `${side === 'left' ? 'Left' : 'Right'} background image` }));
+    if (art) parts.push(about(art));
+    if (sharp && sharp < 150) parts.push(el('p', { className: 'warn', textContent: `${Math.round(sharp)} dpi: may look blurry in print` }));
+    parts.push(slide('Strength', 'opacity', 0, 1), slide('Zoom', 'zoom', 1, 5), slide('Move across', 'fx', 0, 1), slide('Move down', 'fy', 0, 1),
+      row(button('Make it movable', () => {
+        const { x, y, w, h } = area(key, side);
+        delete ground.images[side];
+        const item = { ...makePhoto(image.asset, { x, y, w, h }), fx: image.fx, fy: image.fy, zoom: image.zoom, opacity: image.opacity };
+        items().unshift(item);
+        selected = new Set([item.id]);
+        commit();
+      }), button('Remove', () => { delete ground.images[side]; commit(); })));
+  }
   const full = (k) => project.spreads[k] && k !== 'cover' && hasSide(k, 'left') && hasSide(k, 'right');
   const before = String(Number(key) - 2), after = String(Number(key) + 2);
   if (full(key)) {
@@ -654,21 +704,32 @@ function pagePanel() {
 /* ---------- Photos, pages ---------- */
 function usage() {
   const used = new Map();
-  for (const s of Object.values(project.spreads)) for (const i of s.items) if (i.asset) used.set(i.asset, (used.get(i.asset) || 0) + 1);
+  for (const s of Object.values(project.spreads)) for (const i of [...s.items, ...Object.values(s.background.images)]) if (i.asset) used.set(i.asset, (used.get(i.asset) || 0) + 1);
   return used;
 }
 function thumb(p, onclick, badge) {
-  const node = el('button', { className: 'thumb', title: p.name, onclick }, el('img', { src: `api/image/${p.id}`, alt: p.name, loading: 'lazy', draggable: false }));
+  const node = el('button', { className: 'thumb', title: p.name, onclick }, el('img', { src: p.src || source(p.id, 'thumbnail'), alt: p.name, loading: 'lazy', draggable: false }));
   if (badge) node.append(el('b', { textContent: badge }));
   return node;
 }
-let trayState = '';
+let trayState = '', tab = 'photos';
+function showTab(name) {
+  tab = name;
+  $('tab-photos').ariaPressed = String(name === 'photos');
+  $('tab-art').ariaPressed = String(name === 'art');
+  $('pick').hidden = name !== 'photos';
+  $('find').hidden = name !== 'art';
+  drawTray();
+}
+$('tab-photos').onclick = () => showTab('photos');
+$('tab-art').onclick = () => showTab('art');
 function drawTray() {
   const used = usage(), only = $('unused').checked;
-  const now = JSON.stringify([only, project.id, project.photos.map((p) => [p.id, used.get(p.id)])]);
+  const list = tab === 'art' ? project.art : project.photos;
+  const now = JSON.stringify([only, tab, project.id, list.map((p) => [p.id, used.get(p.id)])]);
   if (now === trayState) return;
   trayState = now;
-  $('photos').replaceChildren(...project.photos.filter((p) => !only || !used.get(p.id)).map((p) => {
+  $('photos').replaceChildren(...list.filter((p) => !only || !used.get(p.id)).map((p) => {
     const node = thumb(p, () => { const one = chosen(); placePhoto(p.id, null, one.length === 1 && one[0].type === 'photo' && !one[0].asset ? one[0] : null); }, used.get(p.id));
     node.draggable = true;
     node.ondragstart = (e) => { e.dataTransfer.setData('text/plain', p.id); e.dataTransfer.effectAllowed = 'copy'; };
@@ -773,6 +834,67 @@ $('take').onclick = () => {
   $('picker').close();
   commit();
 };
+
+/* ---------- Artwork ---------- */
+let asked = null, askTurn = 0;
+const note = (text) => { $('gallery-note').textContent = text; };
+async function search(page) {
+  const mine = ++askTurn;
+  $('found-more').hidden = true;
+  note('Searching…');
+  try {
+    const reply = await api(`artwork?${new URLSearchParams({ ...asked, page })}`);
+    if (mine !== askTurn) return;
+    $('found').append(...reply.items.map((r) => {
+      const tile = thumb({ name: [r.name, r.by && `by ${r.by}`, r.license].filter(Boolean).join(', '), src: `api/artwork/${r.source}/${encodeURIComponent(r.id)}` }, async () => {
+        tile.disabled = true;
+        tile.classList.add('wait');
+        try {
+          project.art.push(await api(`projects/${project.id}/art/${r.source}/${encodeURIComponent(r.id)}`, { method: 'POST' }));
+          tile.classList.add('on');
+          tile.append(el('b', { textContent: 'added' }));
+          drawTray();
+        } catch (e) { tile.disabled = false; toast(e.message); }
+        tile.classList.remove('wait');
+      });
+      tile.append(el('small', { textContent: [r.license, r.vector ? 'any size' : r.w && `${r.w} × ${r.h}`].filter(Boolean).join(' · ') }));
+      return tile;
+    }));
+    note($('found').children.length ? 'Click an image to add it to this album.' : reply.next ? 'Nothing usable on this page of results.' : 'Nothing found. Try an English word, or another source.');
+    $('found-more').hidden = !reply.next;
+    $('found-more').onclick = () => search(reply.next);
+  } catch (e) { if (mine === askTurn) note(e.message); }
+}
+$('search').onsubmit = (e) => {
+  e.preventDefault();
+  const form = e.target;
+  asked = { q: form.q.value.trim(), kind: form.kind.value, source: form.source.value, credit: $('credit').checked };
+  $('found').replaceChildren();
+  if (asked.q) search(1);
+};
+$('credit').onchange = () => { if (asked) $('search').requestSubmit(); };
+$('find').onclick = guarded(async () => {
+  const { openverse } = await api('settings'), option = $('search').source.options[1];
+  option.disabled = !openverse;
+  option.textContent = openverse ? 'Openverse' : 'Openverse (needs a key)';
+  $('gallery').showModal();
+  if (!asked) note('Searches are sent to the chosen source; your photos never are. You can also upload files, for example from openclipart.org.');
+});
+$('upload').onchange = guarded(async () => {
+  const files = [...$('upload').files];
+  $('upload').value = '';
+  let added = 0;
+  for (const file of files) {
+    note(`Adding ${file.name}…`);
+    try {
+      project.art.push(await api(`projects/${project.id}/art?name=${encodeURIComponent(file.name.replace(/\.\w+$/, '').slice(0, 300))}`, { method: 'POST', body: file }));
+      added += 1;
+    } catch (e) { toast(`${file.name}: ${e.message}`); }
+  }
+  note(`Added ${added} of ${files.length}. Find them under Artwork at the left.`);
+  drawTray();
+});
+$('gallery-close').onclick = () => $('gallery').close();
 
 /* ---------- Export ---------- */
 $('close').onclick = () => $('exporting').close();

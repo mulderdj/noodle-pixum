@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Album maker</title>
 <link rel="stylesheet" href="style.css">
 <script type="module" src="app.js"></script>
@@ -31,7 +32,12 @@
     <button id="export" class="primary">Export for Pixum</button>
   </header>
   <aside id="tray">
-    <button id="pick">Add photos from Noodle</button>
+    <div class="tabs">
+      <button id="tab-photos" aria-pressed="true">Photos</button>
+      <button id="tab-art" aria-pressed="false">Artwork</button>
+    </div>
+    <button id="pick" class="tonal">Add photos</button>
+    <button id="find" class="tonal" hidden>Add artwork</button>
     <label class="check"><input type="checkbox" id="unused"> Only unused</label>
     <div id="photos"></div>
   </aside>
@@ -61,6 +67,24 @@
   </header>
   <div id="choices"></div>
   <button id="more">Show more</button>
+</dialog>
+
+<dialog id="gallery">
+  <header>
+    <form id="search">
+      <input name="q" type="search" placeholder="Search for paper texture, flowers, old map…" aria-label="Search artwork" required maxlength="200">
+      <select name="kind" aria-label="Kind"><option value="all">Everything</option><option value="clipart">Clipart</option><option value="photo">Photos and paintings</option></select>
+      <select name="source" aria-label="Source"><option value="commons">Wikimedia Commons</option><option value="openverse">Openverse</option></select>
+      <button class="primary">Search</button>
+    </form>
+    <label class="check"><input type="checkbox" id="credit"> Also show images where you must name the maker</label>
+    <span class="push"></span>
+    <label class="button">Upload images<input id="upload" type="file" accept=".jpg,.jpeg,.png,.svg,.webp,.heic" multiple></label>
+    <button id="gallery-close">Done</button>
+  </header>
+  <p id="gallery-note" role="status"></p>
+  <div id="found"></div>
+  <button id="found-more" hidden>Show more</button>
 </dialog>
 
 <dialog id="exporting">

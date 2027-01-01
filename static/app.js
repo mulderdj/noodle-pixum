@@ -42,7 +42,7 @@ const showHome = guarded(async () => {
   $('home').hidden = false;
   const list = await api('projects');
   $('projects').replaceChildren(...list.map((p) => el('div', { className: 'project' },
-    el('div', {}, el('strong', { textContent: p.name }),
+    el('div', {}, el('strong', { textContent: p.name }), ...(p.product ? [el('small', { textContent: p.product }), el('br')] : []),
       el('small', { textContent: `${p.book.pages} pages, ${p.book.width} × ${p.book.height} mm, saved ${new Date(p.saved * 1000).toLocaleString()}` })),
     el('button', { textContent: 'Open', onclick: () => open(p.id) }),
     el('button', { textContent: 'Delete', onclick: guarded(async () => {
@@ -71,6 +71,7 @@ const open = guarded(async (id) => {
   $('home').hidden = true;
   $('editor').hidden = false;
   $('title').value = project.name;
+  $('product').textContent = $('product').title = project.product;
   $('status').textContent = 'Saved';
   drawAll();
 });
@@ -963,6 +964,7 @@ $('export').onclick = guarded(async () => {
   await api(path, { method: 'POST' });
   $('warnings').replaceChildren();
   $('download').hidden = true;
+  $('exporting-product').textContent = project.product ? `Product: ${project.product}` : '';
   $('progress').textContent = 'Starting…';
   $('exporting').showModal();
   try {

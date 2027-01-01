@@ -25,6 +25,7 @@
   <header>
     <button id="back">Albums</button>
     <input id="title" aria-label="Album name" maxlength="200">
+    <span id="product"></span>
     <span id="status" role="status"></span>
     <button id="undo" title="Ctrl+Z">Undo</button>
     <button id="redo" title="Ctrl+Shift+Z">Redo</button>
@@ -89,6 +90,7 @@
 
 <dialog id="exporting">
   <h2>Export for Pixum</h2>
+  <p id="exporting-product"></p>
   <p id="progress"></p>
   <ul id="warnings"></ul>
   <a id="download" class="primary" hidden>Download .mcfx</a>

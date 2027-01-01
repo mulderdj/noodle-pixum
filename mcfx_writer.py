@@ -19,6 +19,7 @@ import time
 import uuid
 from contextlib import closing
 from pathlib import Path
+from urllib.parse import unquote
 
 from lxml import etree
 from PIL import Image
@@ -66,6 +67,15 @@ class Album:
         else:
             with closing(sqlite3.connect(uri, uri=True)) as db:
                 self._names = {r[0].casefold() for r in db.execute('SELECT Filename FROM Files')}
+
+    @property
+    def product(self):
+        """The product chosen in Fotowelt, such as "Large, matte photo paper (ALB98)"."""
+        name, code = (self.root.get(key) or '' for key in ('article_name', 'productname'))
+        settings = self.root.find('.//articleConfig')
+        variant = settings.get('productvariant_visiblename') if settings is not None else ''
+        name = ', '.join(part for part in (unquote(name).strip(), variant) if part)
+        return f'{name} ({code})' if name and code else name or code
 
     @property
     def page_count(self):

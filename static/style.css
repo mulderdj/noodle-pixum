@@ -111,6 +111,9 @@ input[type=checkbox], input[type=range] { accent-color:var(--accent); padding:0 
 #panel input[type=color] { padding:3px 6px; height:34px }
 #panel textarea { width:100%; min-height:100px; flex:none; resize:vertical }
 #panel p { margin:0; color:var(--soft); overflow-wrap:anywhere }
+#panel .adjust > *+* { margin-top:8px }
+#panel .adjust summary { cursor:pointer; font:600 15px 'Bricolage Grotesque Variable',system-ui,sans-serif; letter-spacing:-.02em }
+#panel .adjust label span { display:flex; justify-content:space-between }
 #panel .warn { color:var(--warn) }
 
 dialog { border:0; border-radius:28px; padding:26px; max-width:540px; color:var(--ink); background:var(--surface); box-shadow:var(--shadow) }

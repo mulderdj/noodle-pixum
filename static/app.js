@@ -45,6 +45,7 @@ const showHome = guarded(async () => {
     el('div', {}, el('strong', { textContent: p.name }), ...(p.product ? [el('small', { textContent: p.product }), el('br')] : []),
       el('small', { textContent: `${p.book.pages} pages, ${p.book.width} × ${p.book.height} mm, saved ${new Date(p.saved * 1000).toLocaleString()}` })),
     el('button', { textContent: 'Open', onclick: () => open(p.id) }),
+    el('button', { textContent: 'Change product', onclick: () => changeProduct(p.id) }),
     el('button', { textContent: 'Delete', onclick: guarded(async () => {
       if (!confirm(`Delete “${p.name}”? This cannot be undone.`)) return;
       await api(`projects/${p.id}`, { method: 'DELETE' });
@@ -71,7 +72,9 @@ const open = guarded(async (id) => {
   $('home').hidden = true;
   $('editor').hidden = false;
   $('title').value = project.name;
-  $('product').textContent = $('product').title = project.product;
+  $('product').textContent = project.product;
+  $('product').title = `${project.product}: change product`;
+  $('product').hidden = !project.product;
   $('status').textContent = 'Saved';
   drawAll();
 });
@@ -955,6 +958,55 @@ $('upload').onchange = guarded(async () => {
   drawTray();
 });
 $('gallery-close').onclick = () => $('gallery').close();
+
+/* ---------- Another product ---------- */
+let changeId, changeTurn = 0;
+function resetChange(text = '') {
+  changeTurn += 1;
+  $('change-note').textContent = text;
+  $('compare').hidden = $('drop-label').hidden = true;
+  $('drop').checked = false;
+  $('change').disabled = true;
+}
+function changeProduct(id) {
+  changeId = id;
+  $('new-book').value = '';
+  resetChange();
+  $('changing').showModal();
+}
+$('product').onclick = guarded(async () => { await flush(); changeProduct(project.id); });
+$('new-book').onchange = async () => {
+  const file = $('new-book').files[0];
+  resetChange(file ? 'Reading the book…' : '');
+  if (!file) return;
+  const mine = changeTurn;
+  try {
+    const { old, new: now, lost } = await api(`projects/${changeId}/product?check=true`, { method: 'POST', body: file });
+    if (mine !== changeTurn) return;
+    const line = (name, show) => el('tr', {}, el('th', { textContent: name }), ...[old, now].map((b) => el('td', { textContent: show(b) })));
+    $('compare').replaceChildren(el('tr', {}, el('th'), el('th', { textContent: 'Now' }), el('th', { textContent: 'New' })),
+      line('Product', (b) => b.product || 'Unknown'), line('Page size', ({ book }) => `${book.width} × ${book.height} mm`), line('Pages', (b) => b.book.pages));
+    $('compare').hidden = false;
+    const shape = (b) => b.book.width / b.book.height, same = old.book.width === now.book.width && old.book.height === now.book.height;
+    $('change-note').textContent = same ? 'The page size is the same, so the inside pages do not move. Check the cover.'
+      : Math.abs(shape(old) / shape(now) - 1) < 0.02 ? 'Everything is scaled to the new size.'
+        : 'The pages have another shape, so photos are cropped differently. Check every page.';
+    $('drop-label').hidden = !lost.length;
+    $('drop-label').lastElementChild.textContent = `Leave out page${lost.length > 1 ? 's' : ''} ${lost.join(', ')}: the new book has only ${now.book.pages} pages`;
+    $('change').disabled = lost.length > 0;
+  } catch (e) { if (mine === changeTurn) $('change-note').textContent = e.message; }
+};
+$('drop').onchange = () => { $('change').disabled = !$('drop').checked; };
+$('change').onclick = guarded(async () => {
+  $('change').disabled = true;
+  try {
+    const made = await api(`projects/${changeId}/product?drop=${$('drop').checked}`, { method: 'POST', body: $('new-book').files[0] });
+    $('changing').close();
+    await open(made.id);
+    toast('This is the copy for the new product. Check every page and the cover.');
+  } catch (e) { $('change').disabled = false; throw e; }
+});
+$('change-cancel').onclick = () => $('changing').close();
 
 /* ---------- Export ---------- */
 $('close').onclick = () => $('exporting').close();

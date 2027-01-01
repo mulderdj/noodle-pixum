@@ -51,7 +51,7 @@ input[type=checkbox], input[type=range] { accent-color:var(--accent); padding:0 
 #editor > header { grid-column:1/-1; display:flex; gap:8px; align-items:center; padding:10px 14px }
 #title { flex:0 1 300px; font:600 18px 'Bricolage Grotesque Variable',sans-serif; border-color:transparent; background:transparent }
 #title:hover, #title:focus { background:var(--surface) }
-#product { color:var(--soft); min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+#product { color:var(--soft); background:transparent; border-color:transparent; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 #status { flex:1 0 auto; color:var(--soft) }
 #tray, #panel { padding:4px 14px 14px; overflow:auto; display:flex; flex-direction:column; gap:12px }
 #tray { scrollbar-width:thin } #panel { scrollbar-width:thin }
@@ -119,7 +119,11 @@ input[type=checkbox], input[type=range] { accent-color:var(--accent); padding:0 
 
 dialog { border:0; border-radius:28px; padding:26px; max-width:540px; color:var(--ink); background:var(--surface); box-shadow:var(--shadow) }
 dialog::backdrop { background:#0008 }
-#exporting h2 { margin:0 0 10px }
+#changing table { border-collapse:collapse; width:100%; margin-bottom:12px }
+#changing th, #changing td { text-align:left; vertical-align:top; padding:6px 10px 6px 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere }
+#changing th:first-child { white-space:nowrap; padding-right:16px }
+#changing .actions { margin-top:16px }
+#changing h2, #exporting h2 { margin:0 0 10px }
 #warnings { max-height:40vh; overflow:auto; padding-left:18px; overflow-wrap:anywhere }
 #picker, #gallery { width:min(1100px,94vw); max-width:none; height:88vh; padding:0; overflow:hidden }
 #picker[open], #gallery[open] { display:flex; flex-direction:column }

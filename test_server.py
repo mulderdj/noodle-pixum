@@ -1,5 +1,6 @@
 import io
 import os
+import shutil
 import sqlite3
 import time
 import uuid
@@ -174,6 +175,50 @@ def test_product_is_shown(client, project):
     shown = client.get(f'/api/projects/{project["id"]}').json()['product']
     assert code in shown and '%' not in shown
     assert client.get('/api/projects').json()[0]['product'] == shown
+
+
+def other_book(path, width, height, pages):
+    """The template with another page size and fewer pages."""
+    shutil.copy(TEMPLATE, path)
+    with sqlite3.connect(path) as db:
+        data = db.execute("SELECT Data FROM Files WHERE Filename='data.mcf'").fetchone()[0]
+        end = data.index(END_TAG) + len(END_TAG)
+        root = etree.fromstring(data[:end])
+        for page in list(root.iter('page')):
+            if page.get('type') == 'normalpage' and int(page.get('pagenr')) > pages:
+                page.getparent().remove(page)
+            elif page.get('type') != 'fullcover' and page.find('bundlesize') is not None:
+                page.find('bundlesize').set('width', str(width * 20))
+                page.find('bundlesize').set('height', str(height * 10))
+        db.execute("UPDATE Files SET Data=? WHERE Filename='data.mcf'",
+                   (etree.tostring(root) + data[end:],))
+    return path.read_bytes()
+
+
+def test_change_product(client, project, tmp_path):
+    url = f'/api/projects/{project["id"]}'
+    art = client.post(f'{url}/art', content=picture('PNG')).json()['id']
+    project['spreads']['2']['items'] = [item('photo', asset=JPEG, x=0, y=0), item('photo', asset=art)]
+    project['spreads']['24']['items'] = [item('text', text='Bye')]
+    client.put(url, json=project)
+    before = client.get(url).json()
+    small = other_book(tmp_path / 'small.mcfx', 102.5, 135, 20)
+
+    report = client.post(f'{url}/product?check=true', content=small).json()
+    assert report['lost'] == [24] and report['new']['book']['width'] == 102.5
+    assert client.post(f'{url}/product', content=small).status_code == 409
+    assert client.post(f'{url}/product', content=b'no').status_code == 400
+    assert len(client.get('/api/projects').json()) == 1  # nothing is left behind
+
+    made = client.post(f'{url}/product?drop=true', content=small).json()['id']
+    assert client.get(url).json() == before
+    copy = client.get(f'/api/projects/{made}').json()
+    assert copy['spreads']['2']['items'][0]['w'] == 45 and copy['art'][0]['id'] == art
+    assert client.put(f'/api/projects/{made}', json=copy).status_code == 200
+    client.post(f'/api/projects/{made}/export')
+    while (job := client.get(f'/api/projects/{made}/export').json())['state'] == 'running':
+        time.sleep(.05)
+    assert job['state'] == 'ready', job
 
 
 def test_photos_are_listed(client):

@@ -16,7 +16,7 @@
     <h2>New album</h2>
     <label>Name <input name="name" required maxlength="200"></label>
     <label>Empty book saved from Pixum Fotowelt <input name="file" type="file" accept=".mcfx" required></label>
-    <p>In Fotowelt, pick the size, paper and number of pages, then save the empty book as .mcfx. Those choices cannot be changed here.</p>
+    <p>In Fotowelt, pick the size, paper and number of pages, then save the empty book as .mcfx. You can move an album to another product later.</p>
     <button class="primary">Create album</button>
   </form>
 </main>
@@ -25,7 +25,7 @@
   <header>
     <button id="back">Albums</button>
     <input id="title" aria-label="Album name" maxlength="200">
-    <span id="product"></span>
+    <button id="product" title="Change product" hidden></button>
     <span id="status" role="status"></span>
     <button id="undo" title="Ctrl+Z">Undo</button>
     <button id="redo" title="Ctrl+Shift+Z">Redo</button>
@@ -86,6 +86,16 @@
   <p id="gallery-note" role="status"></p>
   <div id="found"></div>
   <button id="found-more" hidden>Show more</button>
+</dialog>
+
+<dialog id="changing">
+  <h2>Change product</h2>
+  <p>In Fotowelt, save an empty book of the product you want, then choose that file here. The design is fitted to it in a copy; this album stays as it is.</p>
+  <input id="new-book" type="file" accept=".mcfx" aria-label="Empty book of the new product">
+  <p id="change-note" role="status"></p>
+  <table id="compare" hidden></table>
+  <label id="drop-label" class="check" hidden><input type="checkbox" id="drop"> <span></span></label>
+  <div class="actions"><button id="change" class="primary" disabled>Make the copy</button> <button id="change-cancel">Cancel</button></div>
 </dialog>
 
 <dialog id="exporting">

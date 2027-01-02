@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { bledBox, coverZones, faceMetrics, foldOf, pageArea, textZones } from '../static/geometry.js';
+import { bledBox, coverZones, faceMetrics, foldOf, pageArea, placeBar, textZones } from '../static/geometry.js';
 
 const BOOK = { pages: 26, width: 280, height: 210, coverWidth: 570, coverHeight: 214 };
 const size = (k) => pageArea(BOOK, k, 'both');
@@ -45,4 +45,15 @@ test('texts are told about the edge and the fold separately', () => {
   assert.deepEqual(zones('cover', 200, 283), ['across']);
   assert.deepEqual(zones('cover', 281, 289), []); // the title on the spine
   assert.deepEqual(zones('cover', 300, 500), []);
+});
+test('the toolbar stays beside the selection and in view', () => {
+  const view = { x: 0, y: 0, r: 800, b: 600 }, bar = { w: 200, h: 40 }, at = (x, y, r, b, v = view) => placeBar({ x, y, r, b }, bar, v);
+  assert.deepEqual(at(300, 200, 500, 400), { x: 300, y: 120 });
+  assert.deepEqual(at(300, 20, 500, 200), { x: 300, y: 212 }); // no room above
+  assert.deepEqual(at(0, 200, 50, 300), { x: 4, y: 120 }); // left edge
+  assert.deepEqual(at(750, 200, 800, 300), { x: 596, y: 120 }); // right edge
+  assert.deepEqual(at(-100, -100, 900, 700), { x: 300, y: 4 }); // larger than the window
+  // A photo that fills the page: inside it, clear of the handles at its top edge.
+  assert.deepEqual(at(0, 0, 400, 528, { x: -36, y: -36, r: 764, b: 564 }), { x: 100, y: 12 });
+  assert.deepEqual(at(300, 590, 500, 900), { x: 300, y: 510 }); // mostly below the window
 });

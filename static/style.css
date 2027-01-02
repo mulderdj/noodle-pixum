@@ -93,6 +93,16 @@ input[type=checkbox], input[type=range] { accent-color:var(--accent); padding:0 
 .trim { inset:0; outline:1px solid #e5484d }
 .safe { border:1px dotted #0004 }
 .guide { background:#d6249f; z-index:5 }
+.own { position:absolute; background:linear-gradient(#0aa2c0,#0aa2c0) center/100% 1px no-repeat }
+.own.x { top:0; bottom:0; width:7px; margin-left:-3px; background-size:1px 100%; cursor:ew-resize }
+.own.y { left:0; right:0; height:7px; margin-top:-3px; cursor:ns-resize }
+.own span { display:none; position:absolute; left:8px; top:8px; padding:1px 6px; border-radius:6px; background:#0b7285; color:#fff; font-size:12px; white-space:nowrap; z-index:6 }
+.own:hover span { display:block }
+.ruler { position:absolute; color:#5f6368; font-size:9px; opacity:.75 }
+.ruler.x { left:0; right:0; top:-32px; height:14px; cursor:ns-resize }
+.ruler.y { top:0; bottom:0; left:-32px; width:14px; cursor:ew-resize }
+.ruler span { position:absolute; padding-left:2px; line-height:1 }
+.ruler.y span { padding:2px 0 0 2px }
 .item { position:absolute }
 .item .clip { position:absolute; inset:0; overflow:hidden }
 .item img { position:absolute; max-width:none; pointer-events:none }
@@ -134,14 +144,28 @@ dialog::backdrop { background:#0008 }
 #changing th:first-child { white-space:nowrap; padding-right:16px }
 #changing .actions, #conflict .actions { margin-top:16px }
 #warnings li { margin-bottom:4px }
+#layouts .actions { margin-top:16px }
+#layouts { width:min(540px,94vw) }
+#saved { max-height:50vh; overflow:auto }
+#keep-layout { display:flex; gap:8px }
+#keep-layout input { flex:1; min-width:0 }
+.project > .mini { position:relative; flex:none; overflow:hidden; background:#fff; border:1px solid var(--line) }
+.mini i { position:absolute; background:#b9c6d8 }
+.mini i.text { background:repeating-linear-gradient(#5f6368 0 1px,transparent 1px 4px) }
+#overview { width:min(1200px,96vw); max-width:none; height:90vh; padding:0; overflow:hidden }
+#overview-pages { display:flex; flex-wrap:wrap; align-content:flex-start; gap:14px; padding:16px; overflow:auto; height:calc(90vh - 70px) }
+#overview-pages button { display:grid; gap:6px; justify-items:center; padding:8px; border-color:transparent; border-radius:14px; background:var(--hover) }
+#overview-pages button.on { background:var(--tonal) }
+#overview-pages button.over { outline:3px solid var(--accent) }
+#overview-pages .sheet { pointer-events:none }
 #history .actions { margin-top:16px }
 #history { width:min(540px,94vw) }
 #versions { max-height:50vh; overflow:auto }
-#changing h2, #history h2, #conflict h2, #exporting h2 { margin:0 0 10px }
+#changing h2, #layouts h2, #history h2, #conflict h2, #exporting h2 { margin:0 0 10px }
 #warnings { max-height:40vh; overflow:auto; padding-left:18px; overflow-wrap:anywhere }
 #picker, #gallery { width:min(1100px,94vw); max-width:none; height:88vh; padding:0; overflow:hidden }
 #picker[open], #gallery[open] { display:flex; flex-direction:column }
-#picker header, #gallery header { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; padding:16px 18px }
+#picker header, #gallery header, #overview header { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; padding:16px 18px }
 #album { max-width:320px }
 #count { flex:1; color:var(--soft) }
 #search { display:flex; flex-wrap:wrap; gap:8px; flex:1 1 100% }

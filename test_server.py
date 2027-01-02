@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from lxml import etree
 from PIL import Image
 
+import resize
 import server
 from mcfx_writer import END_TAG
 
@@ -267,6 +268,51 @@ def test_saving_from_two_windows(client, project):
     made = client.post(f'{url}/copy', json=mine).json()['id']
     assert client.get(f'/api/projects/{made}').json()['name'] == 'Mine (copy)'
     assert client.get(url).json()['name'] == project['name']
+
+
+def test_guides_and_text_styles(client, project):
+    url = f'/api/projects/{project["id"]}'
+    project['guides'] = {'pages': {'x': [20.5], 'y': []}, 'cover': {'x': [], 'y': [100]}}
+    project['styles'] = [{'id': 's', 'name': 'Title', 'size': 30, 'bold': True}]
+    project['spreads']['2']['items'] = [item('text', text='Hi', style='s')]
+    client.put(url, json=project).raise_for_status()
+    found = client.get(url).json()
+    assert found['guides'] == project['guides'] and found['styles'][0]['font'] == 'Arial'
+    assert found['spreads']['2']['items'][0]['style'] == 's'
+    made = client.post(f'{url}/product', content=open(TEMPLATE, 'rb').read()).json()['id']
+    assert client.get(f'/api/projects/{made}').json()['guides'] == project['guides']
+    client.put(url, json={**project, 'rev': 2, 'guides': None, 'styles': []}).raise_for_status()
+    at = client.get(f'{url}/versions').json()[0]['at']
+    client.post(f'{url}/versions/{at}').raise_for_status()
+    assert client.get(url).json()['styles'] == found['styles']
+    for bad in ({'guides': {'pages': {'x': ['a']}}}, {'styles': [{'id': 's', 'name': ''}]}):
+        assert client.put(url, json={**project, 'rev': 4, **bad}).status_code == 422
+
+
+def test_guides_and_styles_scale_with_the_page():
+    old = {'width': 200, 'height': 200, 'coverWidth': 420, 'coverHeight': 200}
+    new = {'width': 300, 'height': 400, 'coverWidth': 630, 'coverHeight': 400}
+    data = {'guides': {k: {'x': [10], 'y': [10]} for k in ('pages', 'cover')}, 'styles': [{'size': 10}]}
+    made = resize.helpers(data, old, new)
+    assert made == {'guides': {k: {'x': [15], 'y': [20]} for k in ('pages', 'cover')},
+                    'styles': [{'size': 15}]}
+    assert data['styles'] == [{'size': 10}]
+    assert resize.helpers({}, old, new) == {'guides': None, 'styles': None}
+
+
+def test_saved_layouts(client, project):
+    layout = {'name': 'Mine', 'w': 200, 'h': 200, 'items': [item('photo', asset=JPEG), item('text')]}
+    client.post('/api/layouts', json=layout).raise_for_status()
+    saved = client.get('/api/layouts').json()
+    assert saved[0]['name'] == 'Mine' and saved[0]['items'][0]['asset'] is None
+    assert client.post('/api/layouts', json={**layout, 'items': []}).status_code == 422
+    backup = client.get('/api/backup').content
+    client.post('/api/backup', content=backup).raise_for_status()
+    assert client.get('/api/layouts').json() == saved  # no doubles
+    client.delete(f'/api/layouts/{saved[0]["id"]}').raise_for_status()
+    assert client.get('/api/layouts').json() == []
+    client.post('/api/backup', content=backup).raise_for_status()
+    assert client.get('/api/layouts').json() == saved
 
 
 def test_trash(client, project):

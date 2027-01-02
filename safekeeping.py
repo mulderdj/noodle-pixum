@@ -9,9 +9,10 @@ from pathlib import Path
 
 HOUR, DAY = 3600, 86400
 KEEP = 30 * DAY
+DESIGN = ('name', 'photos', 'adjust', 'guides', 'styles', 'spreads')  # what going back restores
 MAX_FILE = 300 * 1024 * 1024
 ID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
-MEMBER = re.compile(rf'({ID})/(project\.json|template\.mcfx|versions/\d{{1,12}}\.json|'
+MEMBER = re.compile(rf'layouts\.json|({ID})/(project\.json|template\.mcfx|versions/\d{{1,12}}\.json|'
                     rf'art/{ID}\.(?:json|jpg|png|preview\.webp|thumbnail\.webp))')
 
 
@@ -78,7 +79,10 @@ def recover(folder, projects):
 
 def pack(projects, target):
     """Everything needed to restore the albums. The photos themselves stay in Noodle."""
+    layouts = projects.parent / 'layouts.json'
     with zipfile.ZipFile(target, 'w') as out:
+        if layouts.exists():
+            out.write(layouts, layouts.name, zipfile.ZIP_DEFLATED)
         for project in sorted(projects.glob('*/project.json')):
             folder = project.parent
             for path in [project, folder / 'template.mcfx', *folder.glob('versions/*.json'),
@@ -104,7 +108,7 @@ def unpack(source, target):
                     if size > MAX_FILE:
                         raise ValueError(f'{info.filename} is too large')
                     out.write(chunk)
-    return [Path(p) for p in sorted(target.iterdir())]
+    return sorted(p for p in target.iterdir() if p.is_dir())
 
 
 def new_name(folder, projects):

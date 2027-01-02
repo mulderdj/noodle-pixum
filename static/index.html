@@ -56,6 +56,9 @@
       <button id="add-frame">Empty frame</button>
       <label>Layout for <select id="side"><option value="left">left page</option><option value="right">right page</option><option value="both">both pages</option></select></label>
       <select id="layout" aria-label="Layout"></select>
+      <button id="suggest" title="Find a layout that fits the photos on this page">Suggest</button>
+      <button id="my-layouts">My layouts</button>
+      <button id="all-pages">All pages</button>
       <label class="check"><input type="checkbox" id="snap" checked> Snap</label>
       <label>Zoom <input type="range" id="zoom" min="0.5" max="3" step="0.1" value="1"></label>
     </div>
@@ -103,6 +106,19 @@
   <table id="compare" hidden></table>
   <label id="drop-label" class="check" hidden><input type="checkbox" id="drop"> <span></span></label>
   <div class="actions"><button id="change" class="primary" disabled>Make the copy</button> <button id="change-cancel">Cancel</button></div>
+</dialog>
+
+<dialog id="layouts">
+  <h2>My layouts</h2>
+  <p>Saved layouts work in every album. Photos and texts on the page move into the layout you use.</p>
+  <form id="keep-layout"><input id="layout-name" placeholder="Name for the layout of this page" aria-label="Name" required maxlength="60"> <button class="primary">Save</button></form>
+  <div id="saved"></div>
+  <div class="actions"><button id="layouts-close">Close</button></div>
+</dialog>
+
+<dialog id="overview">
+  <header><strong>All pages</strong><span>Drag pages to another place, or click them to open them.</span><span class="push"></span><button id="overview-close">Close</button></header>
+  <div id="overview-pages"></div>
 </dialog>
 
 <dialog id="history">

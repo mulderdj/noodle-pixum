@@ -13,11 +13,14 @@ import uuid
 from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
+from urllib.request import getproxies
 
+import httpcore
 import httpx
 from fastapi import HTTPException
 from PIL import Image
 
+import safekeeping
 from exporter import printable
 
 OPENVERSE_ID = os.environ.get('OPENVERSE_ID', '')
@@ -27,7 +30,41 @@ MAX_BYTES = 100 * 1024 * 1024
 COMMONS = 'https://commons.wikimedia.org/w/api.php'
 OPENVERSE = 'https://api.openverse.org/v1'
 
-web = httpx.AsyncClient(timeout=60, headers={
+
+async def _addresses(host, port):
+    """Where a site is. Fails if any of that is in the home network."""
+    try:
+        found = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as error:
+        raise HTTPException(502, f'Cannot reach {host}') from error
+    found = [f[4][0] for f in found]
+    if not found or not all(ipaddress.ip_address(f.split('%')[0]).is_global for f in found):
+        raise HTTPException(502, 'That image has an unusable address')
+    return found
+
+
+class PublicOnly(httpcore.AnyIOBackend):
+    """Connects to the very address that was checked: a second lookup could give another one."""
+
+    async def connect_tcp(self, host, port, **options):
+        problem = None
+        for address in await _addresses(host, port):
+            try:
+                return await super().connect_tcp(address, port, **options)
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as error:
+                problem = error
+        raise problem
+
+
+def _transport():
+    if getproxies():  # then the proxy looks up the addresses
+        return None
+    transport = httpx.AsyncHTTPTransport()
+    transport._pool._network_backend = PublicOnly()  # httpx has no setting for it
+    return transport
+
+
+web = httpx.AsyncClient(timeout=60, transport=_transport(), headers={
     'user-agent': 'album-maker/1.0' + (f' ({CONTACT})' if CONTACT else '')})
 results = OrderedDict()  # (source, id) -> search result; images are only fetched from here
 busy = asyncio.Semaphore(4)
@@ -135,13 +172,7 @@ async def _check_public(url):
     parts = urlsplit(url)
     if parts.scheme not in ('http', 'https') or not parts.hostname:
         raise HTTPException(502, 'That image has an unusable address')
-    try:
-        found = await asyncio.get_running_loop().getaddrinfo(
-            parts.hostname, parts.port or 443, type=socket.SOCK_STREAM)
-    except OSError as error:
-        raise HTTPException(502, f'Cannot reach {parts.hostname}') from error
-    if not all(ipaddress.ip_address(f[4][0].split('%')[0]).is_global for f in found):
-        raise HTTPException(502, 'That image has an unusable address')
+    await _addresses(parts.hostname, parts.port or 443)
 
 
 async def download(url, limit=MAX_BYTES, headers=None):
@@ -212,7 +243,7 @@ def keep(folder, data, facts):
         raw.unlink(missing_ok=True)
         drawn.unlink(missing_ok=True)
     record = {**facts, 'id': key, 'w': size[0], 'h': size[1], 'added': time.time()}
-    (folder / f'{key}.json').write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
+    safekeeping.write(folder / f'{key}.json', record)  # last: `listing` sees only finished ones
     return record
 
 

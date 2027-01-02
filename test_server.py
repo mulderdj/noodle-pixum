@@ -7,6 +7,7 @@ import sqlite3
 import time
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
@@ -15,6 +16,7 @@ from lxml import etree
 from PIL import Image
 
 import resize
+import safekeeping
 import server
 from mcfx_writer import END_TAG
 
@@ -55,6 +57,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(server, 'DATA', tmp_path)
     monkeypatch.setattr(server, 'URL', 'http://noodle')
     monkeypatch.setattr(server, 'KEY', 'key')
+    server.tries.clear()
     monkeypatch.setattr(server, 'noodle', httpx.AsyncClient(
         base_url='http://noodle/api', headers={'x-api-key': 'key'},
         transport=httpx.MockTransport(noodle)))
@@ -623,3 +626,77 @@ def test_password_and_foreign_sites(client, monkeypatch):
     assert client.get('/').status_code == 401
     assert client.get('/', auth=('me', 'wrong')).status_code == 401
     assert client.get('/', auth=('me', 'sécret')).status_code == 200
+
+
+def test_needs_a_password_behind_a_proxy(client, monkeypatch):
+    for name in ('X-Forwarded-For', 'Forwarded'):
+        assert client.get('/api/projects', headers={name: 'for=1.2.3.4'}).status_code == 503
+    monkeypatch.setattr(server, 'OPEN_PROXY', True)
+    assert client.get('/api/projects', headers={'X-Forwarded-For': '1.2.3.4'}).status_code == 200
+    monkeypatch.setattr(server, 'OPEN_PROXY', False)
+    monkeypatch.setattr(server, 'PASSWORD', 'x')
+    assert client.get('/api/projects', auth=('', 'x'),
+                      headers={'X-Forwarded-For': '1.2.3.4'}).status_code == 200
+
+
+def test_guessing_the_password_is_slow(client, monkeypatch):
+    clock = [time.monotonic()]
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(server, 'PASSWORD', 'x')
+    for _ in range(30):  # a browser that asks first is not guessing
+        assert client.get('/').status_code == 401
+    for _ in range(20):
+        assert client.get('/', auth=('', 'wrong')).status_code == 401
+    assert client.get('/', auth=('', 'x')).status_code == 429
+    clock[0] += 61
+    assert client.get('/', auth=('', 'x')).status_code == 200
+
+
+def test_a_damaged_album_does_not_hide_the_others(client, project):
+    broken = server.DATA / 'projects' / str(uuid.uuid4())
+    broken.mkdir()
+    (broken / 'project.json').write_text('')
+    assert [p['id'] for p in client.get('/api/projects').json()] == [project['id']]
+    backup = client.get('/api/backup').content
+    assert client.post('/api/backup', content=backup).json() == {'count': 1}
+
+
+def test_saving_at_the_same_time(tmp_path):
+    path = tmp_path / 'x.json'
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda n: safekeeping.write(path, ['x' * 5000, n]), range(200)))
+    assert safekeeping.read(path)[0] == 'x' * 5000 and list(tmp_path.iterdir()) == [path]
+
+
+def test_layouts_saved_at_the_same_time_are_all_kept(client):
+    def save(n):
+        return client.post('/api/layouts', json={'id': str(uuid.uuid4()), 'name': str(n), 'w': 100,
+                                                 'h': 100, 'items': [item('photo')]}).status_code
+    with ThreadPoolExecutor(8) as pool:
+        assert set(pool.map(save, range(40))) == {200}
+    assert len(client.get('/api/layouts').json()) == 40
+
+
+def test_backups_that_are_too_large(client, project, monkeypatch):
+    backup = client.get('/api/backup').content
+    monkeypatch.setattr(server, 'MAX_BACKUP', 1000)
+    assert client.post('/api/backup', content=backup).status_code == 413
+    monkeypatch.setattr(server, 'MAX_BACKUP', 2 ** 31)
+    for name, value in (('MAX_BACKUP', 100000), ('MAX_FILES', 1)):
+        with monkeypatch.context() as patch:
+            patch.setattr(safekeeping, name, value)
+            assert client.post('/api/backup', content=backup).status_code == 400
+    assert len(client.get('/api/projects').json()) == 1
+    assert not list(server.DATA.glob('restore-*'))
+
+
+@pytest.mark.parametrize('code', [
+    'CREATE TRIGGER t AFTER UPDATE ON Files BEGIN DELETE FROM Files; END',
+    'CREATE VIEW v AS SELECT 1', 'CREATE TABLE Other(a)'])
+def test_rejects_books_with_code_inside(client, tmp_path, code):
+    path = tmp_path / 'bad.mcfx'
+    shutil.copy(TEMPLATE, path)
+    with sqlite3.connect(path) as db:
+        db.execute(code)
+    assert client.post('/api/projects', params={'name': 'x'},
+                       content=path.read_bytes()).status_code == 400

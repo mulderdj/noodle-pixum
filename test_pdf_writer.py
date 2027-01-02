@@ -183,3 +183,13 @@ def test_editor_shows_the_fonts_that_are_printed():
         assert (folder / name).exists()
     assert all(f"'{font}'" in css for font in pdf_writer.FONTS.values())
 
+
+
+def test_many_pages_of_text_at_once(tmp_path):
+    data = album('photobox')
+    for n, spread in enumerate(data['spreads'].values()):
+        spread['items'] = [item('text', text=f'Chapter {n} ' * 30, x=x, y=10, w=90, h=150,
+                                font=font, bold=n % 2 == 0)
+                           for x, font in ((10, 'Georgia'), (110, 'Arial'), (300, 'Calibri'))]
+    _, warnings = make(data, tmp_path)
+    assert warnings == [] and (tmp_path / 'export.zip').exists()

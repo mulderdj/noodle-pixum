@@ -42,11 +42,21 @@ def _pad(xml):
     return data.ljust(size, b'\xfb')
 
 
+def _check(db):
+    """Only the one table that Fotowelt makes: triggers and views would run code of a stranger."""
+    db.execute('PRAGMA trusted_schema = OFF')
+    for kind, name, sql in db.execute('SELECT type, name, sql FROM sqlite_master'):
+        if (kind, name) != ('table', 'Files') and kind != 'index' \
+                and not name.startswith('sqlite_') or 'VIRTUAL' in (sql or '').upper().split()[:3]:
+            raise ValueError(f'Unexpected {kind} {name!r} in the book')
+
+
 class Album:
     def __init__(self, template, clear=True):
         self.template = Path(template)
         uri = self.template.resolve().as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True)) as db:
+            _check(db)
             row = db.execute("SELECT Data FROM Files WHERE Filename='data.mcf'").fetchone()
         if row is None or END_TAG not in row[0]:
             raise ValueError(f'{template} has no usable data.mcf layout')
@@ -259,6 +269,7 @@ class Album:
         try:
             with closing(sqlite3.connect(partial)) as db:
                 # No journal needed: a file that fails is thrown away.
+                db.execute('PRAGMA trusted_schema = OFF')
                 db.execute('PRAGMA journal_mode=OFF')
                 db.execute('PRAGMA synchronous=OFF')
                 with db:

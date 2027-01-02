@@ -1,7 +1,10 @@
 """Trash, earlier versions and backups of albums."""
 import json
+import logging
+import os
 import re
 import shutil
+import tempfile
 import time
 import uuid
 import zipfile
@@ -11,6 +14,7 @@ HOUR, DAY = 3600, 86400
 KEEP = 30 * DAY
 DESIGN = ('name', 'photos', 'adjust', 'guides', 'styles', 'spreads')  # what going back restores
 MAX_FILE = 300 * 1024 * 1024
+MAX_BACKUP, MAX_FILES = 4 * 1024 ** 3, 10000  # when unpacked
 ID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 MEMBER = re.compile(rf'layouts\.json|({ID})/(project\.json|template\.mcfx|comments\.json|versions/\d{{1,12}}\.json|'
                     rf'art/{ID}\.(?:json|jpg|png|preview\.webp|thumbnail\.webp))')
@@ -21,9 +25,35 @@ def read(path):
 
 
 def write(path, data):
-    partial = path.with_name(path.name + '.part')
-    partial.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-    partial.replace(path)
+    """Replace a file as a whole, in such a way that it also survives a power cut."""
+    handle, partial = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.part', dir=path.parent)
+    try:
+        with open(handle, 'w', encoding='utf-8') as file:
+            json.dump(data, file, ensure_ascii=False)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(partial, path)
+    except BaseException:
+        Path(partial).unlink(missing_ok=True)
+        raise
+    folder = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    except OSError:
+        pass  # some network drives cannot do this for a folder
+    finally:
+        os.close(folder)
+
+
+def readable(paths):
+    """The contents of these files. A damaged one must not hide the others."""
+    for path in paths:
+        try:
+            yield path, read(path)
+        except FileNotFoundError:
+            pass  # moved to the trash just now
+        except (OSError, ValueError) as error:
+            logging.getLogger('uvicorn.error').warning('Cannot read %s: %s', path, error)
 
 
 def versions(folder):
@@ -61,10 +91,9 @@ def discard(folder, trash):
 def discarded(trash):
     """What is in the trash, newest first; what has been there too long is removed for good."""
     found = []
-    for path in trash.glob('*/project.json'):
-        data = read(path)
+    for path, data in readable(trash.glob('*/project.json')):
         if time.time() - data['deleted'] > KEEP:
-            shutil.rmtree(path.parent)
+            shutil.rmtree(path.parent, ignore_errors=True)
         else:
             found.append({k: data[k] for k in ('id', 'name', 'deleted')})
     return sorted(found, key=lambda p: p['deleted'], reverse=True)
@@ -77,26 +106,52 @@ def recover(folder, projects):
     folder.rename(projects / folder.name)
 
 
-def pack(projects, target):
-    """Everything needed to restore the albums. The photos themselves stay in Noodle."""
+def pack(projects, target, locked):
+    """Everything needed to restore the albums. The photos themselves stay in Noodle.
+
+    `locked(name)` is a lock that keeps others from moving that album.
+    """
     layouts = projects.parent / 'layouts.json'
     with zipfile.ZipFile(target, 'w') as out:
         if layouts.exists():
             out.write(layouts, layouts.name, zipfile.ZIP_DEFLATED)
-        for project in sorted(projects.glob('*/project.json')):
-            folder = project.parent
-            for path in [project, folder / 'template.mcfx', *folder.glob('comments.json'),
-                         *folder.glob('versions/*.json'),
-                         *folder.glob('art/*')]:
-                name = path.relative_to(projects).as_posix()
-                if MEMBER.fullmatch(name):
-                    out.write(path, name, zipfile.ZIP_DEFLATED if path.suffix in ('.json', '.mcfx')
-                              else zipfile.ZIP_STORED)
+        for project, _ in readable(sorted(projects.glob('*/project.json'))):
+            _pack_album(out, project.parent, locked(project.parent.name))
+
+
+def _pack_album(out, folder, lock):
+    with lock:
+        try:
+            place = os.open(folder, os.O_RDONLY)  # stays valid when the album is moved to the trash
+        except FileNotFoundError:
+            return
+        names = [p.relative_to(folder).as_posix() for p in [
+            folder / 'project.json', folder / 'template.mcfx', *folder.glob('comments.json'),
+            *folder.glob('versions/*.json'), *folder.glob('art/*')]]
+        names = [n for n in names if MEMBER.fullmatch(f'{folder.name}/{n}')]
+        texts = {n: (folder / n).read_bytes() for n in names if n.endswith('.json')}
+    try:
+        for name in names:
+            full = f'{folder.name}/{name}'
+            if name in texts:
+                out.writestr(full, texts[name], zipfile.ZIP_DEFLATED)
+                continue
+            try:
+                file = open(name, 'rb', opener=lambda path, how: os.open(path, how, dir_fd=place))
+            except FileNotFoundError:
+                continue  # removed in the meantime
+            with file, out.open(zipfile.ZipInfo(full, time.localtime()[:6]), 'w') as member:
+                shutil.copyfileobj(file, member, 1 << 20)
+    finally:
+        os.close(place)
 
 
 def unpack(source, target):
     """Take a backup apart into one folder per album. Anything unexpected raises ValueError."""
     with zipfile.ZipFile(source) as backup:
+        total = 0
+        if len(backup.infolist()) > MAX_FILES:
+            raise ValueError('That backup has too many files')
         for info in backup.infolist():
             if not MEMBER.fullmatch(info.filename):
                 raise ValueError(f'Unexpected file {info.filename!r}')
@@ -106,6 +161,9 @@ def unpack(source, target):
             with backup.open(info) as file, open(path, 'wb') as out:
                 while chunk := file.read(1 << 20):
                     size += len(chunk)
+                    total += len(chunk)
+                    if total > MAX_BACKUP:
+                        raise ValueError('That backup is too large')
                     if size > MAX_FILE:
                         raise ValueError(f'{info.filename} is too large')
                     out.write(chunk)

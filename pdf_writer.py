@@ -70,7 +70,7 @@ ffi.cdef('''
     void pango_cairo_show_layout_line(cairo_t *, PangoLayoutLine *);
     int FcConfigAppFontAddDir(void *, const unsigned char *);
 ''')
-_libraries, _lock = [], threading.Lock()
+_libraries, _lock = [], threading.RLock()  # Pango is not made for several threads at once
 
 
 def _pango():
@@ -273,7 +273,8 @@ class Sheets:
         style = (text, width * MM, font, size, bold, italic)
         self._add(page, z, 'text', box=(x, y, width, height), style=style, color=color,
                   turn=rotation, align=align, valign=valign)
-        with _Text(cairo.Context(cairo.ImageSurface(cairo.FORMAT_A8, 1, 1)), *style) as laid:
+        with _lock, \
+                _Text(cairo.Context(cairo.ImageSurface(cairo.FORMAT_A8, 1, 1)), *style) as laid:
             return laid.unknown
 
     def _views(self):
@@ -393,7 +394,7 @@ class Sheets:
         context.clip()
         context.scale(1 / MM, 1 / MM)
         context.set_source_rgb(*_color(color))
-        with _Text(context, *style) as laid:
+        with _lock, _Text(context, *style) as laid:
             laid.draw(w * MM, h * MM, align, valign)
 
     def _draw(self, context, view, raster=False):

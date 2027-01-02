@@ -34,20 +34,27 @@ Measured on 4 cores with a stand-in gallery on the same machine, so a home serve
 
 ## Should Pillow be replaced?
 
-No. Each tool read a 12-megapixel JPEG, changed its exposure and saturation, and saved it at quality 95.
+No. Edits are stored as settings and applied to every photo at export, so the time for the whole book is what counts. Each tool adjusted the exposure and saturation of 150 photos (12 megapixels, 5 MB each) and saved them at quality 95. Downloading and writing the `.mcfx` are not included.
 
-| Tool | 1 photo at a time | 2 at a time | 4 at a time | Memory with 4 |
-|---|---|---|---|---|
-| Pillow (now) | 226 ms | 125 ms | **72 ms** | 553 MB |
-| libvips 8.18 | 242 ms | 120 ms | 90 ms | 189 MB |
-| Rust (zune-jpeg, jpeg-encoder) | 378 ms | 192 ms | 100 ms | 163 MB |
+| Tool | 150 photos | Peak memory |
+|---|---|---|
+| Pillow, 2 at a time (now) | 18.6 s | 310 MB |
+| Pillow, 4 at a time | **10.1 s** | 633 MB |
+| libvips 8.18, 4 at a time | 11.9 s | 230 MB |
+| Rust (zune-jpeg, jpeg-encoder), 4 at a time | 13.9 s | 176 MB |
+| Pillow, 4 at a time, photos reduced to 400 dpi at their printed size | 11.1 s | 544 MB |
 
-With sharpening and 4 at a time, Pillow took 175 ms and libvips 202 ms. Rust was not tested with sharpening.
-
-- Pillow's heavy work already runs in compiled C code; Python only gives the orders. About two thirds of the time is reading and writing the JPEG.
+- Pillow's heavy work already runs in compiled C code, on all cores; Python only gives the orders.
 - The Rust version was a short test program, not a tuned one. A tuned one could be faster, but would mean rewriting and maintaining the image code.
-- The app adjusts 2 photos at a time to save memory. Using 4 would cut that step by roughly 40%, for about 260 MB more memory.
+- Reducing photos to their printed size does not save time, but made these files 37% smaller (677 instead of 1,081 MB).
+- In a shorter test with sharpening, 4 at a time, Pillow took 175 ms per photo and libvips 202 ms. Rust was not tested with sharpening.
 - libvips is the one to switch to if memory becomes the limit, for example on a small NAS or with 50-megapixel photos.
+
+What should help more than another tool:
+
+1. Process 4 photos at a time when there is enough memory.
+2. Keep finished photos, so that the next export only processes what changed. Today every export downloads and processes everything again.
+3. Start processing each photo as soon as it is downloaded. Today processing waits for the last download.
 
 ## Photo formats
 

@@ -43,15 +43,17 @@ export function filter(a, long) {
   const name = JSON.stringify([a, blur]);
   if (!made.has(name)) {
     if (!store) document.body.append(store = svg('svg', { width: 0, height: 0, 'aria-hidden': 'true', style: 'position:absolute' }));
-    const id = `adjust-${made.size}`, [r, g, b] = curves(a);
-    const node = svg('filter', { id, x: 0, y: 0, width: '100%', height: '100%', 'color-interpolation-filters': 'sRGB' },
-      svg('feColorMatrix', { type: 'matrix', values: [...matrix(a).flatMap((row) => [...row, 0, 0]), 0, 0, 0, 1, 0].join(' ') }),
-      svg('feComponentTransfer', { result: 'toned' },
-        ...[['R', r], ['G', g], ['B', b]].map(([c, v]) => svg(`feFunc${c}`, { type: 'table', tableValues: v.map((n) => n.toFixed(4)).join(' ') }))));
+    const id = `adjust-${made.size}`, colours = a.bw || a.saturation;
+    const light = (change) => svg('feComponentTransfer', {}, ...curves(change).map((v, n) => svg(`feFunc${'RGB'[n]}`, { type: 'table', tableValues: v.map((x) => x.toFixed(4)).join(' ') })));
+    const node = svg('filter', { id, x: 0, y: 0, width: '100%', height: '100%', 'color-interpolation-filters': 'sRGB' }, light(colours ? { ...a, warmth: 0 } : a));
+    if (colours) { // first the light: stronger colours could be too bright for highlights to save
+      node.append(svg('feColorMatrix', { type: 'matrix', values: [...matrix(a).flatMap((row) => [...row, 0, 0]), 0, 0, 0, 1, 0].join(' ') }),
+        light({ ...Object.fromEntries(SLIDERS.map((n) => [n, 0])), warmth: a.warmth }));
+    }
+    node.lastChild.setAttribute('result', 'toned');
     if (blur) {
       const much = Math.round(a.sharpness * 1.5) / 100;
-      node.append(svg('feGaussianBlur', { stdDeviation: blur }), svg('feComposite', { in: 'toned', operator: 'arithmetic', k1: 0, k2: 1 + much, k3: -much, k4: 0, in2: 'blur' }));
-      node.children[2].setAttribute('result', 'blur');
+      node.append(svg('feGaussianBlur', { stdDeviation: blur, result: 'blur' }), svg('feComposite', { in: 'toned', operator: 'arithmetic', k1: 0, k2: 1 + much, k3: -much, k4: 0, in2: 'blur' }));
     }
     store.append(node);
     made.set(name, id);

@@ -1,9 +1,13 @@
 """Photo adjustments for print. static/adjust.js previews the same sums: keep the two in step."""
 import io
+from functools import lru_cache
 
 from PIL import Image, ImageChops, ImageCms, ImageFilter
 
 SLIDERS = ('exposure', 'contrast', 'shadows', 'highlights', 'warmth', 'saturation', 'sharpness')
+LIGHT = SLIDERS[:5]  # what `curves` does
+SRGB = ImageCms.createProfile('sRGB')
+SRGB_BYTES = ImageCms.ImageCmsProfile(SRGB).tobytes()
 
 
 def combine(*parts):
@@ -45,48 +49,88 @@ def matrix(a):
             for row in range(3)]
 
 
-def _srgb(image):
-    """Screens show sRGB, so work in it; also turns CMYK and grey pictures into RGB."""
+@lru_cache(64)
+def _differs(data):
+    """Does this colour profile give other colours than sRGB? Its name does not tell."""
+    try:
+        profile = ImageCms.ImageCmsProfile(io.BytesIO(data))
+        if profile.profile.xcolor_space.strip() != 'RGB':
+            return True
+        levels = range(0, 256, 51)
+        colors = Image.new('RGB', (36, 6))
+        colors.putdata([(r, g, b) for r in levels for g in levels for b in levels])
+        shown = ImageCms.profileToProfile(colors, profile, SRGB)
+    except (ImageCms.PyCMSError, OSError, ValueError, TypeError):
+        return False  # broken: use the colours as they are
+    return max(high for _, high in ImageChops.difference(colors, shown).getextrema()) > 3
+
+
+def foreign(image):
+    """Would this picture look wrong as plain sRGB?"""
     profile = image.info.get('icc_profile')
+    return image.mode in ('CMYK', 'LAB') or bool(profile) and _differs(profile)
+
+
+def srgb(image):
+    """The picture in the colours of a screen: RGB, or RGBA if it is see-through."""
+    alpha = image.convert('RGBA').getchannel('A') if image.has_transparency_data else None
+    profile = image.info.get('icc_profile') if foreign(image) else None
     if image.mode.startswith('I'):
         image = image.convert('I').point(lambda v: v / 256).convert('L')
-    if image.mode in ('P', '1', 'LA', 'RGBA', 'PA'):
+    if image.mode in ('1', 'L', 'LA', 'La'):
+        image = image.convert('L')
+    elif image.mode not in ('CMYK', 'LAB'):
         image = image.convert('RGB')
     if profile:
         try:
-            return ImageCms.profileToProfile(image, ImageCms.ImageCmsProfile(io.BytesIO(profile)),
-                                             ImageCms.createProfile('sRGB'), outputMode='RGB')
-        except (ImageCms.PyCMSError, OSError, ValueError):
-            pass  # a broken or mismatched profile: use the colours as they are
-    return image.convert('RGB')
+            image = ImageCms.profileToProfile(image, ImageCms.ImageCmsProfile(io.BytesIO(profile)),
+                                              SRGB, outputMode='RGB')
+        except (ImageCms.PyCMSError, OSError, ValueError, TypeError):
+            pass  # a mismatched profile: use the colours as they are
+    image = image.convert('RGB')
+    image.info.pop('icc_profile', None)
+    if alpha:
+        image.putalpha(alpha)
+    return image
 
 
 def lost(picture, a):
-    """How much of a small picture (bytes) becomes plain white and plain black by adjusting it."""
+    """How much of a small picture (bytes) becomes plain white, plain black, or loses the detail of
+    one of its colours by adjusting it."""
     with Image.open(io.BytesIO(picture)) as image:
-        before = _srgb(image)
+        before = srgb(image).convert('RGB')
     after = _adjusted(before, a)
     total = before.width * before.height
 
-    def part(result, pick, levels):
+    def part(result):
         red, green, blue = result.split()
-        return sum(pick(pick(red, green), blue).histogram()[levels]) / total
-    return [max(0, round(part(after, pick, levels) - part(before, pick, levels), 3)) for pick, levels in
-            ((ImageChops.darker, slice(251, 256)), (ImageChops.lighter, slice(0, 5)))]
+        least, most = (pick(pick(red, green), blue).histogram()
+                       for pick in (ImageChops.darker, ImageChops.lighter))
+        white = sum(least[251:])
+        return white / total, sum(most[:5]) / total, (sum(most[251:]) - white) / total
+    return [max(0, round(y - x, 3)) for x, y in zip(part(before), part(after))]
 
 
 def _adjusted(result, a):
     """Change the light and colours of an sRGB picture."""
+    steps = [a]
     if a['bw'] or a['saturation']:
-        result = result.convert('RGB', [v for row in matrix(a) for v in (*row, 0)])
-    return result.point([round(v * 255) for curve in curves(a) for v in curve])
+        # First the light: stronger colours could be too bright for highlights to save.
+        steps = [{**a, 'warmth': 0}, {**dict.fromkeys(SLIDERS, 0), 'warmth': a['warmth']}]
+    for n, step in enumerate(steps):
+        if n:
+            result = result.convert('RGB', [v for row in matrix(a) for v in (*row, 0)])
+        if any(step[name] for name in LIGHT):
+            result = result.point([round(v * 255) for curve in curves(step) for v in curve])
+    return result
 
 
 def apply(source, a, target):
     """Write an adjusted copy of a JPEG/PNG as `target` plus the right ending; return its path."""
     with Image.open(source) as image:
-        alpha = image.convert('RGBA').getchannel('A') if image.has_transparency_data else None
-        result = _adjusted(_srgb(image), a)
+        result = srgb(image)
+    alpha = result.getchannel('A') if result.mode == 'RGBA' else None
+    result = _adjusted(result.convert('RGB'), a)
     if a['sharpness'] > 0:
         # The radius follows the photo's size, so that the preview can show the same.
         result = result.filter(ImageFilter.UnsharpMask(
@@ -94,8 +138,8 @@ def apply(source, a, target):
     if alpha:
         result.putalpha(alpha)
         path = target.with_suffix('.png')
-        result.save(path)
+        result.save(path, icc_profile=SRGB_BYTES)
     else:
         path = target.with_suffix('.jpg')
-        result.save(path, quality=95, subsampling=0)
+        result.save(path, quality=95, subsampling=0, icc_profile=SRGB_BYTES)
     return path

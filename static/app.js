@@ -207,10 +207,10 @@ async function readPhotos() {
   const mine = project;
   if (!mine.photos.length) return;
   try {
-    const facts = await api('photos/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mine.photos.map((p) => p.id)) });
+    const { facts, missing } = await api('photos/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mine.photos.map((p) => p.id)) });
     let changed = false, resized = false;
     if (mine !== project) return;
-    lost = new Set(Object.keys(facts).length ? mine.photos.map((p) => p.id).filter((id) => !facts[id]) : []);
+    lost = new Set([...missing, ...[...lost].filter((id) => !facts[id])]);
     for (const p of mine.photos) {
       const now = facts[p.id];
       if (!now) continue;
@@ -1426,8 +1426,10 @@ function problems(light = [], shop = { texts: [], dpi: [] }) {
     }
   }
   for (const l of light) {
-    const [part, colour] = l.white > l.black ? [l.white, 'white'] : [l.black, 'black'];
-    found.push({ text: `${title(l.page)}: the adjustment makes ${Math.round(part * 100)}% of ${nameOf(l.asset)} completely ${colour}`, page: l.page, item: l.item });
+    const plain = Math.max(l.white, l.black), name = nameOf(l.asset);
+    const text = plain >= 0.05 ? `the adjustment makes ${Math.round(plain * 100)}% of ${name} completely ${l.white > l.black ? 'white' : 'black'}`
+      : `the adjustment makes a colour too strong in ${Math.round(l.color * 100)}% of ${name}, so detail is lost`;
+    found.push({ text: `${title(l.page)}: ${text}`, page: l.page, item: l.item });
   }
   const runs = []; // 1, 2, 3, 5 reads as 1–3, 5
   for (const [, n] of blank) { if (runs.at(-1)?.[1] === n - 1) runs.at(-1)[1] = n; else runs.push([n, n]); }

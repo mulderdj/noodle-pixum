@@ -237,3 +237,14 @@ def test_cover_pages_are_centred(tmp_path):
         left, _, right, _ = made[name].convert('L').point(lambda v: 255 * (v < 128)).getbbox()
         bleed = made[name].width - (left + right)
         assert abs(bleed) <= data['print']['bleed'] * 300 / 25.4 + 2
+
+
+def test_pixels_keep_their_colours():
+    surface = pdf_writer._pixels(Image.new('RGBA', (2, 2), (200, 100, 50, 128)))
+    assert bytes(surface.get_data())[:4] == pytest.approx(bytes((25, 50, 100, 128)), abs=1)
+
+
+def test_says_when_a_page_is_too_large(tmp_path, monkeypatch):
+    monkeypatch.setitem(SHOPS['photoweb'], 'limit', .0001)
+    sheets, _ = make(album('photoweb'), tmp_path)
+    assert len(sheets.notes) == 1 and '001' in sheets.notes[0] and 'accepts' in sheets.notes[0]

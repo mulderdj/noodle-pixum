@@ -148,3 +148,19 @@ def test_texts_in_a_drawing_have_letters(tmp_path):
             with Image.open(artwork.file_of(tmp_path / 'art', record['id'])) as image:
                 seen.add(image.getchannel('A').getbbox())
     assert None not in seen and len(seen) == 4
+
+
+def test_a_huge_drawing(tmp_path):
+    svg = SVG.replace(b'viewBox="0 0 20 10"', b'viewBox="0 0 20 10" width="25000" height="12500"')
+    record = artwork.keep(tmp_path / 'art', svg, {})
+    assert (record['w'], record['h']) == (4000, 2000)
+
+
+def test_downloads_into_a_file(web, tmp_path):
+    asyncio.run(artwork.download('https://files.test/1', to=tmp_path / 'x'))
+    assert (tmp_path / 'x').read_bytes() == SVG
+    record = artwork.keep(tmp_path / 'art', tmp_path / 'x', {})
+    assert record['w'] == 4000 and not (tmp_path / 'x').exists()
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(artwork.download('https://files.test/1', 50, to=tmp_path / 'x'))
+    assert error.value.status_code == 413

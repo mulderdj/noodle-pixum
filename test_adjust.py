@@ -7,6 +7,7 @@ import pytest
 from PIL import Image, ImageCms
 
 import adjust
+import exporter
 
 MIX = {'exposure': 35, 'contrast': -40, 'shadows': 60, 'highlights': -80, 'warmth': 25,
        'saturation': -30, 'sharpness': 20, 'bw': False}
@@ -67,3 +68,70 @@ def test_keeps_colours_of_a_profile(tmp_path):
     Image.new('RGB', (20, 20), (200, 30, 90)).save(tmp_path / 'in.png', icc_profile=profile)
     path = adjust.apply(tmp_path / 'in.png', only(sharpness=50), tmp_path / 'out')
     assert all(abs(a - b) < 4 for a, b in zip(Image.open(path).getpixel((9, 9)), (200, 30, 90)))
+
+
+def test_highlights_save_what_strong_colours_would_burn(tmp_path):
+    Image.new('RGB', (20, 20), (240, 200, 190)).save(tmp_path / 'in.png')
+    change = only(saturation=100, highlights=-100, exposure=-40)
+    with Image.open(adjust.apply(tmp_path / 'in.png', change, tmp_path / 'out')) as image:
+        assert 150 < image.getpixel((5, 5))[0] < 250
+    picture = (tmp_path / 'in.png').read_bytes()
+    assert adjust.lost(picture, only(saturation=100)) == [0, 0, 1]
+    assert adjust.lost(picture, change) == [0, 0, 0]
+    assert adjust.lost(picture, only(exposure=100, highlights=100))[0] == 1
+
+
+def icc(space):
+    """A small profile: `createProfile` only makes sRGB, LAB and XYZ."""
+    def s15(v):
+        return round(v * 65536).to_bytes(4, 'big', signed=True)
+
+    def xyz(*v):
+        return b'XYZ \0\0\0\0' + b''.join(map(s15, v))
+
+    def gamma(v):
+        return b'curv\0\0\0\0\0\0\0\x01' + round(v * 256).to_bytes(2, 'big') + b'\0\0'
+    name = b'Linear sRGB' if space == 'linear' else space.encode()
+    text = b'desc\0\0\0\0' + (len(name) + 1).to_bytes(4, 'big') + name + b'\0' + bytes(78)
+    text += bytes(-len(text) % 4)
+    tags = {b'desc': text, b'wtpt': xyz(.9642, 1, .8249), b'cprt': b'text\0\0\0\0x\0\0\0'}
+    if space == 'grey':
+        tags[b'kTRC'] = gamma(1)
+    else:  # the primaries of Display P3 and of sRGB
+        colors = ((.5151, .2412, -.0011), (.2920, .6922, .0419), (.1571, .0666, .7841)) \
+            if space == 'p3' else ((.4361, .2225, .0139), (.3851, .7169, .0971), (.1431, .0606, .7141))
+        for letter, color in zip('rgb', colors):
+            tags[f'{letter}XYZ'.encode()] = xyz(*color)
+            tags[f'{letter}TRC'.encode()] = gamma(1 if space == 'linear' else 2.2)
+    at, table, body = 128 + 4 + 12 * len(tags), b'', b''
+    for tag, data in tags.items():
+        table += tag + (at + len(body)).to_bytes(4, 'big') + len(data).to_bytes(4, 'big')
+        body += data
+    head = ((at + len(body)).to_bytes(4, 'big') + bytes(4) + b'\x02\x10\0\0mntr'
+            + (b'GRAY' if space == 'grey' else b'RGB ') + b'XYZ ' + bytes(12) + b'acsp' + bytes(28)
+            + b''.join(map(s15, (.9642, 1, .8249))) + bytes(48))
+    return head + len(tags).to_bytes(4, 'big') + table + body
+
+
+@pytest.mark.parametrize('space, mode, color, wanted', [
+    ('p3', 'RGB', (200, 100, 100), (213, 95, 96)), ('linear', 'RGB', (55, 55, 55), (128, 128, 128)),
+    ('grey', 'L', 55, (128, 128, 128)), ('grey', 'LA', (55, 99), (128, 128, 128, 99))])
+def test_other_colour_profiles(tmp_path, space, mode, color, wanted):
+    source = tmp_path / 'in.png'
+    Image.new(mode, (40, 40), color).save(source, icc_profile=icc(space))
+    with Image.open(source) as image:
+        assert adjust.foreign(image)
+        assert adjust.srgb(image).getpixel((5, 5)) == pytest.approx(wanted, abs=4)
+    with Image.open(exporter.printable(source, tmp_path, 'out')) as image:
+        assert image.getpixel((5, 5)) == pytest.approx(wanted, abs=4)
+        assert not adjust.foreign(image) and image.info['icc_profile'] == adjust.SRGB_BYTES
+
+
+def test_cmyk_becomes_rgb_and_srgb_stays_as_it_is(tmp_path):
+    Image.new('CMYK', (40, 40), (0, 255, 255, 0)).save(tmp_path / 'in.jpg', icc_profile=icc('p3'))
+    with Image.open(exporter.printable(tmp_path / 'in.jpg', tmp_path, 'out')) as image:
+        assert image.mode == 'RGB' and image.getpixel((5, 5))[0] > 200 > 60 > image.getpixel((5, 5))[1]
+        assert image.info['icc_profile'] == adjust.SRGB_BYTES
+    Image.new('RGB', (40, 40), 'navy').save(tmp_path / 'in.jpg', icc_profile=adjust.SRGB_BYTES)
+    data = (tmp_path / 'in.jpg').read_bytes()
+    assert exporter.printable(tmp_path / 'in.jpg', tmp_path, 'same').read_bytes() == data

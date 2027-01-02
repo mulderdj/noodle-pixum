@@ -15,12 +15,12 @@ register_heif_opener()
 Image.MAX_IMAGE_PIXELS = 300_000_000
 LOW_DPI = 150
 PAGE_BLEED, COVER_BLEED = 3, 10  # mm past the edge, as in Fotowelt's own files
-PLAIN = 'plain'
+PLAIN = 'plain2'  # in the names of finished pictures; another one when `printable` changes
 ADJUST_CODE = Path(adjust.__file__).read_bytes()
 
 
-def workers():
-    """Photos to process at the same time: one per core, as far as the free memory allows."""
+def workers(each=400e6):
+    """Pictures to make at the same time: one per core, as far as the free memory allows."""
     try:
         cores = len(os.sched_getaffinity(0))
     except AttributeError:  # not on Linux
@@ -36,31 +36,27 @@ def workers():
             free = min(free, int(limit) - used)
     except (OSError, TypeError, ValueError):
         pass
-    return max(1, min(cores, 8, int(free // 400e6)))
+    return max(1, min(cores, 8, int(free // each)))
 
 
 def printable(source, target_dir, stem, check=True):
-    """Return a JPEG/PNG with upright pixels; untouched when it already is one.
+    """Return a JPEG/PNG with upright pixels and sRGB colours; untouched when it already is one.
 
-    `check` reads an untouched picture to the end, so that a damaged one raises an error.
+    `check` reads an untouched picture to the end, so that a damaged one raises an error. Without
+    it the picture is only used to adjust, which takes care of the colours itself.
     """
     with Image.open(source) as image:
         kind, upright = image.format, image.getexif().get(274, 1) == 1
-        if kind in ('JPEG', 'PNG') and upright:
+        if kind in ('JPEG', 'PNG') and upright and not (check and adjust.foreign(image)):
             if check:
                 image.draft(None, (image.width // 8, image.height // 8))  # quicker for a JPEG
                 image.load()
             target = target_dir / f'{stem}.{"jpg" if kind == "JPEG" else "png"}'
             Path(source).replace(target)
             return target
-        profile = image.info.get('icc_profile')
-        fixed = ImageOps.exif_transpose(image)
-        if fixed.has_transparency_data:
-            target = target_dir / f'{stem}.png'
-            fixed.convert('RGBA').save(target, icc_profile=profile)
-            return target
-        target = target_dir / f'{stem}.jpg'
-        fixed.convert('RGB').save(target, quality=95, subsampling=0, icc_profile=profile)
+        fixed = adjust.srgb(ImageOps.exif_transpose(image))
+        target = target_dir / f'{stem}.{"png" if fixed.mode == "RGBA" else "jpg"}'
+        fixed.save(target, quality=95, subsampling=0, icc_profile=adjust.SRGB_BYTES)
         return target
 
 

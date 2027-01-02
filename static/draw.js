@@ -37,7 +37,16 @@ export function artist({ album, page = () => '0', source, resized }) {
   const info = (asset) => album().photos.find((p) => p.id === asset) || artwork(asset);
   /* A photo's own adjustment plus the whole book's, as a CSS filter. Artwork only has its own. */
   const tuned = (i, long) => filter(combine(i.adjust, artwork(i.asset) ? null : album().adjust), long);
-  const aspect = (asset) => { const p = info(asset); return p?.w && p?.h ? p.w / p.h : 1.5; };
+  const shapes = new Map(); // of photos whose size Noodle does not know: a small picture only tells the shape
+  const aspect = (asset) => { const p = info(asset); return p?.w && p?.h ? p.w / p.h : shapes.get(asset) || 1.5; };
+  /* Trust the picture over missing or unrotated metadata. */
+  function check(asset, { naturalWidth: w, naturalHeight: h }) {
+    const p = info(asset), real = w / h;
+    if (!p || !real || Math.abs(aspect(asset) / real - 1) < 0.02) return;
+    if (p.w && p.h && Math.abs(p.h / p.w / real - 1) < 0.02) [p.w, p.h] = [p.h, p.w];
+    else { p.w = p.h = null; shapes.set(asset, real); }
+    resized();
+  }
   /* Size of the full photo behind its frame, in mm. */
   const cover = (i) => { const a = aspect(i.asset), w = Math.max(i.w, i.h * a) * i.zoom; return { w, h: w / a }; };
 
@@ -77,15 +86,7 @@ export function artist({ album, page = () => '0', source, resized }) {
       const full = cover(i);
       clip.append(el('img', { src: source(i.asset, size), alt: info(i.asset)?.name || '', draggable: false, style: {
         width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px`, filter: tuned(i, Math.max(full.w, full.h) * s) },
-      onload() {
-        const p = info(i.asset), real = this.naturalWidth / this.naturalHeight;
-        // Trust the picture over missing or unrotated metadata.
-        if (p && Math.abs(aspect(i.asset) / real - 1) > 0.02) {
-          if (p.w && Math.abs(p.h / p.w / real - 1) < 0.02) [p.w, p.h] = [p.h, p.w];
-          else { p.w = this.naturalWidth; p.h = this.naturalHeight; }
-          resized();
-        }
-      } }));
+      onload() { check(i.asset, this); } }));
     }
     node.append(clip);
     return node;
@@ -102,7 +103,7 @@ export function artist({ album, page = () => '0', source, resized }) {
       if (!background.images[side]) continue;
       const i = backdrop(k, side), full = cover(i);
       sheet.append(el('div', { className: 'ground', style: { left: `${i.x * s}px`, top: `${i.y * s}px`, width: `${i.w * s}px`, height: `${i.h * s}px`, opacity: i.opacity, overflow: 'hidden' } },
-        el('img', { src: source(i.asset, size), alt: '', draggable: false, style: {
+        el('img', { src: source(i.asset, size), alt: '', draggable: false, onload() { check(i.asset, this); }, style: {
           width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px`, filter: tuned(i, Math.max(full.w, full.h) * s) } })));
     }
     sheet.append(...list.map((i) => drawItem(i, s, size, k)));

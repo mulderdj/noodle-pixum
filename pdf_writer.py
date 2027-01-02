@@ -16,8 +16,9 @@ from typing import NamedTuple
 
 import cairocffi as cairo
 from cffi import FFI
-from PIL import Image, ImageCms, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
+import adjust
 import geometry
 import resize
 from shops import SHOPS
@@ -33,7 +34,6 @@ FONTS = {  # the free fonts that stand in for these, most of them with the same 
     'Tahoma': 'DejaVu Sans Condensed', 'Times New Roman': 'Liberation Serif',
     'Trebuchet MS': 'Fira Sans', 'Verdana': 'DejaVu Sans'}
 OTHER_FONT = 'Liberation Sans'
-SRGB = ImageCms.createProfile('sRGB')
 
 ffi = FFI()
 ffi.include(cairo.ffi)
@@ -158,8 +158,7 @@ def _color(text):
 
 def _pixels(image):
     """A Pillow image as a cairo surface."""
-    parts = image.convert('RGBA').convert('RGBa').split()
-    data = bytearray(Image.merge('RGBA', [parts[n] for n in (2, 1, 0, 3)]).tobytes())
+    data = bytearray(image.convert('RGBA').convert('RGBa').tobytes('raw', 'BGRa'))
     return cairo.ImageSurface.create_for_data(data, cairo.FORMAT_ARGB32, *image.size)
 
 
@@ -176,50 +175,25 @@ def _shadow(width, height, spread, radius):
     return _pixels(Image.merge('RGBA', (black, black, black, mask))), margin, dots
 
 
-def _foreign(image):
-    """The colour profile of a picture, unless that is the usual sRGB."""
-    try:
-        profile = ImageCms.ImageCmsProfile(io.BytesIO(image.info['icc_profile']))
-        return None if 'srgb' in ImageCms.getProfileDescription(profile).lower() else profile
-    except (KeyError, ImageCms.PyCMSError, OSError, TypeError):
-        return None
-
-
-def _srgb(image):
-    """A profile other than sRGB would get lost, and with it the colours."""
-    source = _foreign(image)
-    if source:
-        try:
-            alpha = image.getchannel('A') if 'A' in image.getbands() else None
-            if image.mode not in ('RGB', 'L', 'CMYK'):
-                image = image.convert('RGB')
-            image = ImageCms.profileToProfile(image, source, SRGB, outputMode='RGB')
-            if alpha:
-                image.putalpha(alpha)
-        except (ImageCms.PyCMSError, OSError, ValueError, TypeError):
-            pass
-    return image
-
-
 def _usable(path, folder, factor):
     """The picture as it can go into the file, made smaller if `factor` is under 0.9."""
     with Image.open(path) as image:
         turned = image.getexif().get(274, 1) != 1
         if image.format == 'JPEG' and image.mode in ('RGB', 'L') and not turned \
-                and factor >= .9 and not _foreign(image):
+                and factor >= .9 and not adjust.foreign(image):
             return path
         name = hashlib.sha256(f'{path} {factor:.4f}'.encode()).hexdigest()[:24]
         if factor < .9:
             image.thumbnail([max(1, math.ceil(v * factor)) for v in image.size], Image.LANCZOS)
         if turned:
             image = ImageOps.exif_transpose(image)
-        clear = image.has_transparency_data
-        image = _srgb(image.convert('RGBA') if clear else image)
+        image = adjust.srgb(image)
+        clear = image.mode == 'RGBA'
         target = folder / f'{name}.{"png" if clear else "jpg"}'
         if clear:
             image.save(target, compress_level=1)
         else:
-            image.convert('RGB').save(target, quality=95, subsampling=0)
+            image.save(target, quality=95, subsampling=0)
         return target
 
 
@@ -442,6 +416,8 @@ class Sheets:
             context.get_source().set_extend(cairo.EXTEND_PAD)
         context.paint_with_alpha(1 if together else opacity)
         context.restore()
+        if raster:
+            surface.finish()  # gives back the memory; a PDF reads its pictures at the end
         if together:
             context.pop_group_to_source()
             context.paint_with_alpha(opacity)
@@ -516,7 +492,7 @@ class Sheets:
         for quality in (95, 90, 80, 70):
             data = io.BytesIO()
             image.save(data, 'JPEG', quality=quality, subsampling=0, dpi=(ppi, ppi),
-                       icc_profile=ImageCms.ImageCmsProfile(SRGB).tobytes())
+                       icc_profile=adjust.SRGB_BYTES)
             if not self.rules['limit'] or data.tell() < self.rules['limit'] * 1e6:
                 break
         return data.getvalue()
@@ -537,10 +513,16 @@ class Sheets:
                 views.append(self._cover())
             with zipfile.ZipFile(f'{output}.zip', 'w') as out, \
                     ThreadPoolExecutor(self.workers) as pool:
+                large = []
                 for at in range(0, len(views), self.workers):  # not all pages in the memory
                     some = views[at:at + self.workers]
                     for view, data in zip(some, pool.map(self._jpg, some)):
                         out.writestr(f'{view.name}.jpg', data)
+                        if self.rules['limit'] and len(data) > self.rules['limit'] * 1e6:
+                            large.append(view.name)
+            if large:
+                self.notes.append(f'{", ".join(large)}: larger than the {self.rules["limit"]} MB '
+                                  f'that {self.rules["name"]} accepts')
             self.files = ['.zip']
             return
         ppi, limit = self.rules.get('ppi'), self.rules['limit']

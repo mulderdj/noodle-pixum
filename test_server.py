@@ -449,9 +449,9 @@ def test_photo_details(client, monkeypatch):
         base_url='http://noodle/api', transport=httpx.MockTransport(answer)))
     monkeypatch.setattr(server, 'seen_faces', {})
     allowed[0] = False
-    assert client.post('/api/photos/check', json=[JPEG]).json()[JPEG]['faces'] is None
+    assert client.post('/api/photos/check', json=[JPEG]).json()['facts'][JPEG]['faces'] is None
     allowed[0] = True
-    found = client.post('/api/photos/check', json=[JPEG]).json()[JPEG]
+    found = client.post('/api/photos/check', json=[JPEG]).json()['facts'][JPEG]
     assert found['faces'] == [[.1, .1, .2, .3]]
     assert [found[n] for n in ('city', 'state', 'country', 'description')] == [
         'Rome', '', 'Italy', 'Dinner']
@@ -466,9 +466,17 @@ def test_finds_lost_light(client, project, monkeypatch):
     url = f'/api/projects/{project["id"]}'
     light, dark = item('photo', asset=JPEG, adjust={'exposure': 100}), item('photo', asset=JPEG)
     project['spreads']['2']['items'] = [light, dark, item('photo', asset=HEIC, adjust={'warmth': 5})]
+    skin = io.BytesIO()
+    Image.new('RGB', (100, 100), (230, 150, 130)).save(skin, 'PNG')
+    art = client.post(f'{url}/art', content=skin.getvalue()).json()['id']
+    strong = item('photo', asset=art, adjust={'saturation': 100})
+    project['spreads']['4']['items'] = [strong]
     client.put(url, json=project).raise_for_status()
-    assert client.get(f'{url}/light').json() == [
-        {'page': '2', 'item': light['id'], 'asset': JPEG, 'white': 1, 'black': 0}]
+    found = client.get(f'{url}/light').json()
+    assert sorted(found, key=lambda f: f['page']) == [
+        {'page': '2', 'item': light['id'], 'asset': JPEG, 'white': 1, 'black': 0,
+         'color': 0},
+        {'page': '4', 'item': strong['id'], 'asset': art, 'white': 0, 'black': 0, 'color': 1}]
 
 
 def test_trash(client, project):
@@ -565,7 +573,9 @@ def test_rejects_wild_adjustments(client, project):
 
 
 def test_photos_are_checked_for_changes(client):
-    facts = client.post('/api/photos/check', json=[JPEG, RAW]).json()
+    reply = client.post('/api/photos/check', json=[JPEG, RAW]).json()
+    facts = reply['facts']
+    assert reply['missing'] == [RAW] and not reply['unreachable']
     assert list(facts) == [JPEG] and facts[JPEG]['w'] == 300 and len(facts[JPEG]['version']) == 12
 
 
@@ -717,3 +727,50 @@ def test_rejects_books_with_code_inside(client, tmp_path, code):
         db.execute(code)
     assert client.post('/api/projects', params={'name': 'x'},
                        content=path.read_bytes()).status_code == 400
+
+
+def answers(monkeypatch, answer):
+    monkeypatch.setattr(server, 'noodle', httpx.AsyncClient(
+        base_url='http://noodle/api', headers={'x-api-key': 'key'},
+        transport=httpx.MockTransport(answer)))
+
+
+def test_photos_that_are_gone_and_photos_that_cannot_be_asked(client, monkeypatch):
+    def answer(request):
+        asset = request.url.path.split('/')[-1]
+        if asset == RAW:
+            return httpx.Response(429)
+        return httpx.Response(404) if asset == JPEG else \
+            httpx.Response(200, json={'id': asset, 'isTrashed': True})
+    answers(monkeypatch, answer)
+    assert client.post('/api/photos/check', json=[JPEG]).json() == {
+        'facts': {}, 'missing': [JPEG], 'unreachable': False}
+    reply = client.post('/api/photos/check', json=[JPEG, HEIC, RAW]).json()
+    assert sorted(reply['missing']) == [JPEG, HEIC] and reply['unreachable']
+    answers(monkeypatch, lambda request: httpx.Response(200, text='<html>Sign in</html>'))
+    assert client.get('/api/albums').status_code == client.get('/api/photos').status_code == 502
+
+
+@pytest.mark.parametrize('turn, size', [(None, (4000, 3000)), (1, (4000, 3000)), ('6', (3000, 4000)),
+                                        (8, (3000, 4000))])
+def test_size_of_a_photo_the_camera_stored_sideways(turn, size):
+    exif = {'exifImageWidth': 4000, 'exifImageHeight': 3000, 'orientation': turn}
+    assert tuple(server._facts({'exifInfo': exif})[n] for n in 'wh') == size
+    known = server._facts({'width': 30, 'height': 40, 'exifInfo': exif})
+    assert (known['w'], known['h']) == (30, 40)
+
+
+def test_asks_again_for_an_original(client, project, monkeypatch):
+    monkeypatch.setattr(server, 'RETRY', (0, 0))
+    url, tries = f'/api/projects/{project["id"]}', []
+
+    def answer(request):
+        if request.url.path.endswith('/original'):
+            tries.append(1)
+            if len(tries) < 3:
+                return httpx.Response(503)
+        return noodle(request)
+    answers(monkeypatch, answer)
+    project['spreads']['2']['items'] = [item('photo', asset=JPEG)]
+    client.put(url, json=project).raise_for_status()
+    assert export(client, url)['warnings'] == [] and len(tries) == 3

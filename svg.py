@@ -3,16 +3,22 @@
 A separate process, so that a hostile or broken file can only take down itself.
 """
 import ctypes
-import io
 import resource
 import sys
 from pathlib import Path
 
 import cairosvg
-from PIL import Image
+from cairosvg.surface import PNGSurface
 
 LONG_SIDE = 4000
 FONTS = Path(__file__).resolve().parent / 'static' / 'fonts' / 'print'
+
+
+class Size(PNGSurface):
+    """Only finds out how large the drawing wants to be."""
+
+    def _create_surface(self, width, height):
+        raise StopIteration(max(width, height))
 
 
 if __name__ == '__main__':
@@ -25,7 +31,8 @@ if __name__ == '__main__':
     with open(sys.argv[1], 'rb') as file:
         data = file.read()
     # CairoSVG ignores links to other files and sites unless told otherwise (unsafe=True).
-    draft = cairosvg.svg2png(bytestring=data)
-    with Image.open(io.BytesIO(draft)) as image:
-        scale = LONG_SIDE / max(image.size)
+    try:
+        Size.convert(bytestring=data)
+    except StopIteration as found:
+        scale = LONG_SIDE / found.value
     cairosvg.svg2png(bytestring=data, scale=scale, write_to=sys.argv[2])

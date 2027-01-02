@@ -17,6 +17,7 @@ import zipfile
 import zlib
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
@@ -296,6 +297,13 @@ async def guard(request: Request, call_next):
     return response
 
 
+class Gone(HTTPException):
+    """Noodle has no such thing (any more)."""
+
+
+RETRY = .5, 1.5  # seconds to wait before asking again
+
+
 async def ask(method, path, **kwargs):
     if not URL or not KEY:
         raise HTTPException(503, 'Set NOODLE_URL and NOODLE_API_KEY first')
@@ -307,13 +315,21 @@ async def ask(method, path, **kwargs):
         raise HTTPException(502, 'Noodle Gallery refused the API key. It needs album.read, '
                                  'asset.read, asset.view and asset.download')
     if reply.status_code != 200:
-        raise HTTPException(502, f'Noodle Gallery answered {reply.status_code}')
+        raise (Gone if reply.status_code in (400, 404) else HTTPException)(
+            502, f'Noodle Gallery answered {reply.status_code}')
     return reply
+
+
+async def ask_json(method, path, **kwargs):
+    try:
+        return (await ask(method, path, **kwargs)).json()
+    except ValueError as error:
+        raise HTTPException(502, 'Noodle Gallery sent an unreadable answer') from error
 
 
 @app.get('/api/albums')
 async def albums():
-    found = (await ask('GET', '/albums')).json()
+    found = await ask_json('GET', '/albums')
     found.sort(key=lambda a: a.get('endDate') or a.get('createdAt') or '', reverse=True)
     return [{'id': a['id'], 'name': a['albumName'], 'count': a['assetCount']} for a in found]
 
@@ -322,8 +338,12 @@ def _facts(asset):
     """Size, and a mark that changes whenever the photo is edited in Noodle."""
     exif = asset.get('exifInfo') or {}
     mark = f'{asset.get("updatedAt")} {asset.get("thumbhash")}'
-    return {'w': asset.get('width') or exif.get('exifImageWidth'),
-            'h': asset.get('height') or exif.get('exifImageHeight'),
+    size = asset.get('width'), asset.get('height')
+    if not all(size):  # as the camera wrote it: possibly on its side
+        size = exif.get('exifImageWidth'), exif.get('exifImageHeight')
+        if str(exif.get('orientation')) in '5678':
+            size = size[::-1]
+    return {'w': size[0], 'h': size[1],
             'version': hashlib.sha256(mark.encode()).hexdigest()[:12]}
 
 
@@ -355,22 +375,27 @@ async def faces(asset):
 
 @app.post('/api/photos/check')
 async def check_photos(ids: Annotated[list[uuid.UUID], Field(max_length=10000)]):
-    """Current facts of photos already in an album; deleted photos are left out."""
-    limit, facts = asyncio.Semaphore(8), {}
+    """Current facts of photos already in an album, which ones are deleted, and whether Noodle did
+    not tell about some."""
+    limit, facts, missing, unreachable = asyncio.Semaphore(8), {}, [], []
 
     async def one(asset):
         async with limit:
             try:
-                found = (await ask('GET', f'/assets/{asset}')).json()
+                found = await ask_json('GET', f'/assets/{asset}')
+            except Gone:
+                return missing.append(str(asset))
             except HTTPException:
-                return
+                return unreachable.append(str(asset))
+            if found.get('isTrashed'):
+                return missing.append(str(asset))
             exif = found.get('exifInfo') or {}
             # Only shown in the editor; an album does not store where its photos were taken.
             facts[str(asset)] = {**_facts(found), 'faces': await faces(asset), **{
                 name: (exif.get(name) or '').strip()[:500]
                 for name in ('city', 'state', 'country', 'description')}}
     await asyncio.gather(*map(one, ids))
-    return facts
+    return {'facts': facts, 'missing': missing, 'unreachable': bool(unreachable)}
 
 
 @app.get('/api/photos')
@@ -380,7 +405,7 @@ async def photos(album: uuid.UUID | None = None, page: int = 1):
              'order': 'asc' if album else 'desc'}
     if album:
         query['albumIds'] = [str(album)]
-    found = (await ask('POST', '/search/metadata', json=query)).json()['assets']
+    found = (await ask_json('POST', '/search/metadata', json=query))['assets']
     items = []
     for asset in found['items']:
         items.append({'id': asset['id'], 'name': asset['originalFileName'], **_facts(asset),
@@ -766,26 +791,40 @@ async def artwork_thumbnail(source: Source, key: str):
     return Response(data, media_type=kind, headers={'Cache-Control': 'private, max-age=86400'})
 
 
+@asynccontextmanager
+async def arriving(folder):
+    """A place for a file that is still coming in."""
+    folder.mkdir(exist_ok=True)
+    path = folder / f'{uuid.uuid4()}.raw'
+    try:
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
+
+
 @app.post('/api/projects/{project}/art')
 async def upload_art(project: uuid.UUID, request: Request,
                      name: Annotated[str, Field(max_length=300)] = ''):
-    folder, data = folder_of(project), bytearray()
-    async for chunk in request.stream():
-        data += chunk
-        if len(data) > artwork.MAX_BYTES:
-            raise HTTPException(413, 'That image file is too large')
+    folder = folder_of(project)
     facts = {'source': 'upload', 'name': name or 'Image', 'by': '', 'license': '',
              'licenseUrl': '', 'page': '', 'credit': False}
-    return await asyncio.to_thread(artwork.keep, folder / 'art', bytes(data), facts)
+    async with arriving(folder / 'art') as raw:
+        with open(raw, 'wb') as out:
+            async for chunk in request.stream():
+                out.write(chunk)
+                if out.tell() > artwork.MAX_BYTES:
+                    raise HTTPException(413, 'That image file is too large')
+        return await asyncio.to_thread(artwork.keep, folder / 'art', raw, facts)
 
 
 @app.post('/api/projects/{project}/art/{source}/{key}')
 async def add_art(project: uuid.UUID, source: Source, key: str):
     folder, found = folder_of(project), artwork.known(source, key)
-    data, _ = await artwork.download(found['file'])
     facts = {k: found[k] for k in
              ('source', 'name', 'by', 'license', 'licenseUrl', 'page', 'credit')}
-    return await asyncio.to_thread(artwork.keep, folder / 'art', data, facts)
+    async with arriving(folder / 'art') as raw:
+        await artwork.download(found['file'], to=raw)
+        return await asyncio.to_thread(artwork.keep, folder / 'art', raw, facts)
 
 
 @app.get('/api/projects/{project}/art/{key}')
@@ -938,21 +977,25 @@ async def light(project: uuid.UUID):
     async def one(asset, changes):
         async with limit:
             try:
-                picture = (await image(uuid.UUID(asset), 'thumbnail')).body
+                if asset in art:
+                    picture = await asyncio.to_thread(
+                        (folder / 'art' / f'{asset}.thumbnail.webp').read_bytes)
+                else:
+                    picture = (await image(uuid.UUID(asset), 'thumbnail')).body
                 for name, change in changes.items():
-                    white, black = await asyncio.to_thread(adjust.lost, picture, change)
-                    if max(white, black) >= .05:
+                    white, black, color = await asyncio.to_thread(adjust.lost, picture, change)
+                    if max(white, black) >= .05 or color >= .1:
                         found.append({'asset': asset, 'recipe': name, 'white': white,
-                                      'black': black})
+                                      'black': black, 'color': color})
             except (HTTPException, OSError, ValueError):
                 pass  # the export reports pictures that cannot be read
     await asyncio.gather(*(
         one(asset, {name: c for name, c in changes.items() if c})
         for asset, changes in exporter.wanted(data, art).items()
-        if asset not in art and any(changes.values())))
+        if any(changes.values())))
     lost = {(f['asset'], f['recipe']): f for f in found}
     return [{'page': key, 'item': use.get('id'), 'white': hit['white'], 'black': hit['black'],
-             'asset': use['asset']}
+             'color': hit['color'], 'asset': use['asset']}
             for key, use, name in exporter.uses(data, art)
             if (hit := lost.get((use['asset'], name)))]
 
@@ -970,6 +1013,22 @@ def preflight(project: uuid.UUID):
 ENDINGS = '.mcfx', '.pdf', '-cover.pdf', '.zip'  # of the files an export can make
 
 
+async def fetch(path, params, target, waits):
+    for wait in (*waits, None):
+        try:
+            async with noodle.stream('GET', path, params=params) as reply:
+                reply.raise_for_status()
+                with open(target, 'wb') as out:
+                    async for chunk in reply.aiter_bytes():
+                        out.write(chunk)
+            return
+        except httpx.HTTPError as error:
+            code = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else 503
+            if wait is None or code < 500 and code != 429:
+                raise
+        await asyncio.sleep(wait)
+
+
 async def prepare(asset, changes, work, prints, pool):
     """Make the pictures of one photo, or reuse those of an earlier export.
 
@@ -977,8 +1036,8 @@ async def prepare(asset, changes, work, prints, pool):
     RAW and for damaged files.
     """
     try:
-        version = _facts((await ask('GET', f'/assets/{asset}')).json())['version']
-    except (HTTPException, ValueError, AttributeError):
+        version = _facts(await ask_json('GET', f'/assets/{asset}'))['version']
+    except (HTTPException, AttributeError):
         version = None  # not known, so do not reuse anything
     for kind in ('original', 'fullsize'):
         if version and (files := exporter.kept(prints, f'{asset}-{version}-{kind}', changes)):
@@ -988,11 +1047,7 @@ async def prepare(asset, changes, work, prints, pool):
         path = f'/assets/{asset}/{"original" if kind == "original" else "thumbnail"}'
         params = {'edited': 'true', **({} if kind == 'original' else {'size': kind})}
         try:
-            async with noodle.stream('GET', path, params=params) as reply:
-                reply.raise_for_status()
-                with open(raw, 'wb') as out:
-                    async for chunk in reply.aiter_bytes():
-                        out.write(chunk)
+            await fetch(path, params, raw, RETRY if kind == 'original' else ())
         except httpx.HTTPError:
             shaky = '-retry'  # may work next time, so do not reuse what comes instead
             continue
@@ -1021,7 +1076,8 @@ def write(folder, data, files, work, art):
     if not data.get('print'):
         album = Album(folder / 'template.mcfx')
         return exporter.build(album, data, files, work, work / 'export.mcfx', art), ['.mcfx']
-    sheets = pdf_writer.Sheets(data, work, exporter.workers())
+    each = 800e6 if data['print']['format'] == 'jpg' else 400e6  # a page in full, or a photo
+    sheets = pdf_writer.Sheets(data, work, exporter.workers(each))
     warnings = exporter.build(sheets, data, files, work, work / 'export', art, sheets.bleeds)
     return [{'text': note} for note in sheets.notes] + warnings, sheets.files
 

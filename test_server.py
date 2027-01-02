@@ -389,6 +389,44 @@ def test_comments(client, project, link):
     assert client.get(f'{url}/share').json()['comments'] == []
 
 
+def test_photo_details(client, monkeypatch):
+    allowed = [True]
+
+    def answer(request):
+        if request.url.path == '/api/faces':
+            box = {'imageWidth': 1000, 'imageHeight': 500, 'boundingBoxY1': 50, 'boundingBoxY2': 150}
+            return httpx.Response(200 if allowed[0] else 403, json=[
+                {**box, 'boundingBoxX1': 100, 'boundingBoxX2': 200},
+                {**box, 'boundingBoxX1': 300, 'boundingBoxX2': 305},  # far away
+                {**box, 'boundingBoxX1': -20, 'boundingBoxX2': 90, 'imageWidth': 0}])
+        return httpx.Response(200, json={'id': JPEG, 'width': 300, 'height': 200, 'exifInfo': {
+            'city': 'Rome', 'state': None, 'country': 'Italy', 'description': ' Dinner '}})
+    monkeypatch.setattr(server, 'noodle', httpx.AsyncClient(
+        base_url='http://noodle/api', transport=httpx.MockTransport(answer)))
+    monkeypatch.setattr(server, 'seen_faces', {})
+    allowed[0] = False
+    assert client.post('/api/photos/check', json=[JPEG]).json()[JPEG]['faces'] is None
+    allowed[0] = True
+    found = client.post('/api/photos/check', json=[JPEG]).json()[JPEG]
+    assert found['faces'] == [[.1, .1, .2, .3]]
+    assert [found[n] for n in ('city', 'state', 'country', 'description')] == [
+        'Rome', '', 'Italy', 'Dinner']
+
+
+def test_finds_lost_light(client, project, monkeypatch):
+    grey = io.BytesIO()
+    Image.new('RGB', (100, 100), (200, 200, 200)).save(grey, 'PNG')
+    monkeypatch.setattr(server, 'noodle', httpx.AsyncClient(
+        base_url='http://noodle/api', transport=httpx.MockTransport(lambda request: httpx.Response(
+            200, content=grey.getvalue(), headers={'content-type': 'image/png'}))))
+    url = f'/api/projects/{project["id"]}'
+    light, dark = item('photo', asset=JPEG, adjust={'exposure': 100}), item('photo', asset=JPEG)
+    project['spreads']['2']['items'] = [light, dark, item('photo', asset=HEIC, adjust={'warmth': 5})]
+    client.put(url, json=project).raise_for_status()
+    assert client.get(f'{url}/light').json() == [
+        {'page': '2', 'item': light['id'], 'asset': JPEG, 'white': 1, 'black': 0}]
+
+
 def test_trash(client, project):
     url, trash = f'/api/projects/{project["id"]}', f'/api/trash/{project["id"]}'
     export(client, url)

@@ -96,3 +96,73 @@ export function divide(photos, pages, W, H) {
   }
   return result;
 }
+
+/* Where to put a photo in its frame so that the faces stay in view. Faces are [x1, y1, x2, y2] as
+   parts of the photo; `w` and `h` are the parts of it that the frame shows. It stays as close to the
+   middle as it can. */
+export function focus(faces, w, h) {
+  const weights = faces.map(([a, b, c, d]) => (c - a) * (d - b));
+  const along = (spans, seen) => {
+    if (seen > 0.999) return 0.5;
+    const last = 1 - seen, middle = last / 2;
+    const score = (at) => spans.reduce((sum, [a, b], n) => {
+      const part = (Math.min(b, at + seen) - Math.max(a, at)) / (b - a);
+      return sum + weights[n] * (part > 0.999 ? 1 : 0.3 * Math.max(0, part));
+    }, 0);
+    let best = middle, most = score(middle);
+    for (const [a, b] of spans) for (const wish of [a, b - seen, (a + b - seen) / 2]) {
+      const at = Math.min(last, Math.max(0, wish)), now = score(at);
+      if (now > most + 1e-9 || (now > most - 1e-9 && Math.abs(at - middle) < Math.abs(best - middle))) { best = at; most = now; }
+    }
+    return best / last;
+  };
+  // Some room around a face, and more above it for the hair.
+  const room = (a, b, before, after) => [Math.max(0, a - (b - a) * before), Math.min(1, b + (b - a) * after)];
+  return { fx: along(faces.map(([a, , c]) => room(a, c, 0.15, 0.15)), w), fy: along(faces.map(([, b, , d]) => room(b, d, 0.35, 0.1)), h) };
+}
+
+const days = (from, to) => (Date.parse(to) - Date.parse(from)) / (24 * HOUR);
+/* Divide photos, in order, into chapters: a new one when most photos of a day are from another place,
+   or after more than three days. Tries cities, then regions, then countries, until there are at most
+   `most`. A photo is { day, city, state, country }. Returns null if there is nothing to divide. */
+export function chapters(photos, most) {
+  for (const level of ['city', 'state', 'country']) {
+    let list = [];
+    for (const photo of photos) {
+      if (list.at(-1)?.to !== photo.day) list.push({ from: photo.day, to: photo.day, photos: [] });
+      list.at(-1).photos.push(photo);
+    }
+    for (const c of list) {
+      const counts = new Map();
+      for (const p of c.photos) if (p[level]) counts.set(p[level], (counts.get(p[level]) || 0) + 1);
+      c.name = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+    }
+    const join = (test) => {
+      const kept = [];
+      for (const c of list) {
+        const last = kept.at(-1);
+        if (last && test(last, c)) kept[kept.length - 1] = { from: last.from || c.from, to: c.to, name: last.name || c.name, photos: [...last.photos, ...c.photos] };
+        else kept.push(c);
+      }
+      list = kept;
+    };
+    const near = (a, b) => !(days(a.to, b.from) > 3);
+    const same = (a, b) => near(a, b) && (a.name === b.name || !a.name || !b.name);
+    join(same);
+    join((a, b) => near(a, b) && Math.min(a.photos.length, b.photos.length) < 4); // a stop on the way
+    join(same);
+    if (list.length > 1 && list.length <= most) return list;
+  }
+  return null;
+}
+/* Divide pages over chapters by their number of photos, at least one and not more than can be filled. */
+export function share(counts, pages) {
+  const got = counts.map(() => 1);
+  for (let left = pages - counts.length; left > 0; left--) {
+    let to = -1;
+    counts.forEach((n, i) => { if (got[i] < n && (to < 0 || n / got[i] > counts[to] / got[to])) to = i; });
+    if (to < 0) break;
+    got[to]++;
+  }
+  return got;
+}

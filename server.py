@@ -27,6 +27,7 @@ from lxml import etree
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 from starlette.background import BackgroundTask
 
+import adjust
 import artwork
 import exporter
 import resize
@@ -263,6 +264,32 @@ def _facts(asset):
             'version': hashlib.sha256(mark.encode()).hexdigest()[:12]}
 
 
+seen_faces = {}  # asset: (when, faces); they rarely change
+
+
+async def faces(asset):
+    """Faces as parts of the photo: [left, top, right, bottom]. None if Noodle does not tell."""
+    when, known = seen_faces.get(asset, (0, None))
+    if time.time() - when < 600:
+        return known
+    try:
+        reply = await noodle.request('GET', '/faces', params={'id': str(asset)})
+        if reply.status_code != 200:
+            return None
+        known = [[min(1, max(0, v)) for v in (
+            f['boundingBoxX1'] / f['imageWidth'], f['boundingBoxY1'] / f['imageHeight'],
+            f['boundingBoxX2'] / f['imageWidth'], f['boundingBoxY2'] / f['imageHeight'])]
+            for f in reply.json() if f['imageWidth'] and f['imageHeight']]
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        return None
+    # Faces in the background do not matter for a layout.
+    known = [f for f in known if f[2] - f[0] > .01 and f[3] - f[1] > .04]
+    if len(seen_faces) > 20000:
+        seen_faces.clear()
+    seen_faces[asset] = time.time(), known
+    return known
+
+
 @app.post('/api/photos/check')
 async def check_photos(ids: Annotated[list[uuid.UUID], Field(max_length=10000)]):
     """Current facts of photos already in an album; deleted photos are left out."""
@@ -271,9 +298,14 @@ async def check_photos(ids: Annotated[list[uuid.UUID], Field(max_length=10000)])
     async def one(asset):
         async with limit:
             try:
-                facts[str(asset)] = _facts((await ask('GET', f'/assets/{asset}')).json())
+                found = (await ask('GET', f'/assets/{asset}')).json()
             except HTTPException:
-                pass
+                return
+            exif = found.get('exifInfo') or {}
+            # Only shown in the editor; an album does not store where its photos were taken.
+            facts[str(asset)] = {**_facts(found), 'faces': await faces(asset), **{
+                name: (exif.get(name) or '').strip()[:500]
+                for name in ('city', 'state', 'country', 'description')}}
     await asyncio.gather(*map(one, ids))
     return facts
 
@@ -805,6 +837,35 @@ async def comment(folder: Shared, new: Comment):
                   'at': time.time(), 'done': False})
     store_comments(folder, found)
     return found
+
+
+@app.get('/api/projects/{project}/light')
+async def light(project: uuid.UUID):
+    """Photos that lose detail because of their adjustment, judged on small versions."""
+    folder = folder_of(project)
+    data, limit, found = load(folder), asyncio.Semaphore(8), []
+    art = {r['id'] for r in artwork.listing(folder / 'art')}
+
+    async def one(asset, changes):
+        async with limit:
+            try:
+                picture = (await image(uuid.UUID(asset), 'thumbnail')).body
+                for name, change in changes.items():
+                    white, black = await asyncio.to_thread(adjust.lost, picture, change)
+                    if max(white, black) >= .05:
+                        found.append({'asset': asset, 'recipe': name, 'white': white,
+                                      'black': black})
+            except (HTTPException, OSError, ValueError):
+                pass  # the export reports pictures that cannot be read
+    await asyncio.gather(*(
+        one(asset, {name: c for name, c in changes.items() if c})
+        for asset, changes in exporter.wanted(data, art).items()
+        if asset not in art and any(changes.values())))
+    lost = {(f['asset'], f['recipe']): f for f in found}
+    return [{'page': key, 'item': use.get('id'), 'white': hit['white'], 'black': hit['black'],
+             'asset': use['asset']}
+            for key, use, name in exporter.uses(data, art)
+            if (hit := lost.get((use['asset'], name)))]
 
 
 async def prepare(asset, changes, work, prints, pool):

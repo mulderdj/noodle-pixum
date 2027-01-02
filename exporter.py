@@ -79,12 +79,17 @@ def _change(use, project, artwork):
 def wanted(project, artwork=()):
     """Every picture the book needs: {asset id: {recipe: adjustment or None}}."""
     found = {}
-    for spread in project['spreads'].values():
+    for _, use, name in uses(project, artwork):
+        found.setdefault(use['asset'], {})[name] = _change(use, project, artwork)
+    return found
+
+
+def uses(project, artwork=()):
+    """Every place where a picture is used: (page, item or background, recipe)."""
+    for key, spread in project['spreads'].items():
         for use in [*spread['items'], *spread['background'].get('images', {}).values()]:
             if use.get('asset'):
-                change = _change(use, project, artwork)
-                found.setdefault(use['asset'], {})[recipe(change)] = change
-    return found
+                yield key, use, recipe(_change(use, project, artwork))
 
 
 def kept(prints, stem, recipes):

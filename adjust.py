@@ -1,7 +1,7 @@
 """Photo adjustments for print. static/adjust.js previews the same sums: keep the two in step."""
 import io
 
-from PIL import Image, ImageCms, ImageFilter
+from PIL import Image, ImageChops, ImageCms, ImageFilter
 
 SLIDERS = ('exposure', 'contrast', 'shadows', 'highlights', 'warmth', 'saturation', 'sharpness')
 
@@ -61,14 +61,32 @@ def _srgb(image):
     return image.convert('RGB')
 
 
+def lost(picture, a):
+    """How much of a small picture (bytes) becomes plain white and plain black by adjusting it."""
+    with Image.open(io.BytesIO(picture)) as image:
+        before = _srgb(image)
+    after = _adjusted(before, a)
+    total = before.width * before.height
+
+    def part(result, pick, levels):
+        red, green, blue = result.split()
+        return sum(pick(pick(red, green), blue).histogram()[levels]) / total
+    return [max(0, round(part(after, pick, levels) - part(before, pick, levels), 3)) for pick, levels in
+            ((ImageChops.darker, slice(251, 256)), (ImageChops.lighter, slice(0, 5)))]
+
+
+def _adjusted(result, a):
+    """Change the light and colours of an sRGB picture."""
+    if a['bw'] or a['saturation']:
+        result = result.convert('RGB', [v for row in matrix(a) for v in (*row, 0)])
+    return result.point([round(v * 255) for curve in curves(a) for v in curve])
+
+
 def apply(source, a, target):
     """Write an adjusted copy of a JPEG/PNG as `target` plus the right ending; return its path."""
     with Image.open(source) as image:
         alpha = image.convert('RGBA').getchannel('A') if image.has_transparency_data else None
-        result = _srgb(image)
-    if a['bw'] or a['saturation']:
-        result = result.convert('RGB', [v for row in matrix(a) for v in (*row, 0)])
-    result = result.point([round(v * 255) for curve in curves(a) for v in curve])
+        result = _adjusted(_srgb(image), a)
     if a['sharpness'] > 0:
         # The radius follows the photo's size, so that the preview can show the same.
         result = result.filter(ImageFilter.UnsharpMask(

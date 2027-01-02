@@ -1,6 +1,6 @@
 import { SLIDERS, combine, tidy } from './adjust.js';
 import { artist, el } from './draw.js';
-import { GAP, MARGIN, arrangements, divide } from './layouts.js';
+import { GAP, MARGIN, arrangements, chapters, divide, focus, share } from './layouts.js';
 
 const $ = (id) => document.getElementById(id);
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -198,11 +198,12 @@ const source = (asset, size) => (artwork(asset) ? `api/projects/${project.id}/ar
 /* Changes made in Noodle give a photo a new version, and so a new address. */
 const versions = new Map();
 let lost = new Set(); // photos that are no longer in Noodle
-let checking = false;
-async function checkPhotos() {
+const details = new Map(); // faces, place and description of each photo, as Noodle has them now
+let checking = null;
+const checkPhotos = () => (checking ||= readPhotos().finally(() => { checking = null; }));
+async function readPhotos() {
   const mine = project;
-  if (checking || !mine.photos.length) return;
-  checking = true;
+  if (!mine.photos.length) return;
   try {
     const facts = await api('photos/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mine.photos.map((p) => p.id)) });
     let changed = false, resized = false;
@@ -211,13 +212,88 @@ async function checkPhotos() {
     for (const p of mine.photos) {
       const now = facts[p.id];
       if (!now) continue;
+      const { faces, city, state, country, description } = now, was = JSON.stringify(details.get(p.id));
+      details.set(p.id, { faces, city, state, country, description });
+      if (was !== JSON.stringify(details.get(p.id))) changed = true;
       if (versions.get(p.id) !== now.version) { versions.set(p.id, now.version); changed = true; }
       if (now.w && now.h && (now.w !== p.w || now.h !== p.h)) { p.w = now.w; p.h = now.h; resized = true; }
     }
     if ($('editor').hidden || !(changed || resized)) return;
     if (resized) { snapshot = state(); touch(); }
     drawAll();
-  } catch { /* Noodle is unreachable: keep showing what we have. */ } finally { checking = false; }
+  } catch { /* Noodle is unreachable: keep showing what we have. */ }
+}
+/* Wait until the details of all photos are known, or cannot be had. */
+async function knowPhotos() {
+  for (let n = 0; n < 2 && project.photos.some((p) => !details.has(p.id) && !lost.has(p.id)); n++) { toast('Looking up the photos…'); await checkPhotos(); }
+}
+
+/* ---------- Faces ---------- */
+const facesOf = (i) => (i.asset && details.get(i.asset)?.faces) || [];
+/* Where each face lands on the sheet, in mm, and how much of it is inside the frame. */
+function facesIn(i, k) {
+  const f = bled(i, k), full = cover(f), x = f.x + (f.w - full.w) * i.fx, y = f.y + (f.h - full.h) * i.fy;
+  const part = (a, b, lo, hi) => Math.max(0, Math.min(b, hi) - Math.max(a, lo)) / (b - a);
+  return facesOf(i).map(([x1, y1, x2, y2]) => {
+    const [a, b, c, d] = [x + x1 * full.w, y + y1 * full.h, x + x2 * full.w, y + y2 * full.h];
+    return { x: a, r: c, seen: part(a, c, f.x, f.x + f.w) * part(b, d, f.y, f.y + f.h) };
+  });
+}
+/* A better place for a photo of which faces are cut off, if there is one. */
+function better(i, k) {
+  if (facesIn(i, k).every((f) => f.seen > 0.98)) return null;
+  const f = bled(i, k), full = cover(f), to = focus(facesOf(i), f.w / full.w, f.h / full.h);
+  const total = (n) => facesIn(n, k).reduce((sum, x) => sum + x.seen, 0);
+  return total({ ...i, ...to }) > total(i) + 0.02 ? to : null;
+}
+const keepFaces = (i, k = key) => Object.assign(i, better(i, k));
+const onFold = (i, k) => {
+  const middle = sheetSize(k).w / 2;
+  return i.r % 360 === 0 && facesIn(i, k).some((f) => f.seen > 0.5 && f.x < middle - 1 && f.r > middle + 1);
+};
+const allPhotos = () => order().flatMap((k) => project.spreads[k].items.filter((i) => i.type === 'photo' && i.asset).map((i) => [i, k]));
+
+/* ---------- Words from the photos ---------- */
+const STYLE = { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' };
+const dayOf = (asset) => (info(asset)?.taken || '').slice(0, 10);
+function dates(from, to = from) {
+  const [a, b] = [Date.parse(from), Date.parse(to)];
+  return a && b ? new Intl.DateTimeFormat(undefined, STYLE).formatRange(a, b) : '';
+}
+function wordsFor(asset) {
+  const d = details.get(asset), place = [d?.city || d?.state, d?.country].filter(Boolean).join(', '), date = dates(dayOf(asset));
+  return Object.fromEntries(Object.entries({ Description: d?.description, Place: place, Date: date, 'Place and date': place && date && `${place}, ${date}` }).filter(([, v]) => v));
+}
+const styled = (id) => { const s = project.styles.find((n) => n.id === id) || STYLES.find((n) => n.id === id); return { ...lookOf(s), style: project.styles.includes(s) ? id : null }; };
+/* Put a caption under a photo. Where there is no room, the photo gets a little lower. */
+function caption(i, text) {
+  const { w, h } = sheetSize(), middle = w / 2, left = middle - i.x, right = i.x + i.w - middle;
+  let from = Math.max(i.x, 5), to = Math.min(i.x + i.w, w - 5);
+  if (left > 1 && right > 1) { if (left > right) to = Math.min(to, middle - 5); else from = Math.max(from, middle + 5); }
+  const t = { ...makeText({ x: round(from), y: 0, w: round(to - from), h: 1 }), ...styled('caption'), text };
+  const line = t.size * 25.4 / 72 * 1.2;
+  for (let n = 1; n <= 4; n++) { t.h = round(line * n + 0.5); if (!overflows(t)) break; }
+  const end = Math.min(i.y + i.h, h - 5), clear = (y) => y + t.h <= h - 5 && !items().some((o) => { const b = bounds(o); return o !== i && b.x < to && b.r > from && b.y < y + t.h && b.b > y; });
+  t.y = round(i.y + i.h + 1);
+  if (!clear(t.y)) {
+    const height = round(end - t.h - 1 - i.y);
+    if (height < 20) return false;
+    i.h = height; t.y = round(i.y + height + 1);
+    keepFaces(i);
+  }
+  items().push(t);
+  return true;
+}
+function captionPanel(photos) {
+  const words = photos.map((i) => wordsFor(i.asset)), kinds = ['Description', 'Place', 'Date', 'Place and date'].filter((n) => words.some((w) => w[n]));
+  if (!kinds.length) return [];
+  const select = el('select', { onchange: () => {
+    let full = 0;
+    photos.forEach((i, n) => { const text = words[n][select.value]; if (text && (i.r % 360 || !caption(i, text))) full++; });
+    commit();
+    if (full) toast(`No room for ${full} caption${full === 1 ? '' : 's'}: the photo is too low or turned`);
+  } }, el('option', { value: '', textContent: 'Choose…' }), ...kinds.map((n) => el('option', { value: n, textContent: photos.length === 1 ? `${n}: ${words[0][n].slice(0, 40)}` : n })));
+  return [el('label', {}, 'Add caption', select)];
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && project && !$('editor').hidden) { checkPhotos(); loadNotes(); } });
 const dpi = (i) => { const p = info(i.asset); return p?.w ? 25.4 * Math.min(p.w / i.w, p.h / i.h) / i.zoom : null; };
@@ -500,6 +576,7 @@ function add(item) { items().push(item); selected = new Set([item.id]); cropping
 function placePhoto(asset, at, target) {
   if (target?.type === 'photo') {
     Object.assign(target, { asset, fx: 0.5, fy: 0.5, zoom: 1, adjust: null });
+    keepFaces(target);
     selected = new Set([target.id]);
     return commit();
   }
@@ -545,7 +622,7 @@ $('layout').onchange = () => {
   if (here.filter((i) => i.asset).length > photos.length) return toast('There are more photos here than this layout holds. Remove some first.');
   here.sort((a, b) => !a.asset - !b.asset);
   here.splice(photos.length).forEach((i) => items().splice(items().indexOf(i), 1));
-  photos.forEach((box, n) => (here[n] ? Object.assign(here[n], box, { r: 0 }) : items().push(makePhoto(null, box))));
+  photos.forEach((box, n) => (here[n] ? keepFaces(Object.assign(here[n], box, { r: 0 })) : items().push(makePhoto(null, box))));
   if (text) items().push({ ...makeText(text), text: 'Caption', align: 'center' });
   selected.clear(); cropping = null;
   commit();
@@ -569,17 +646,22 @@ $('suggest').onclick = () => {
   if (full.length > 12) return toast('This works for up to 12 photos');
   const order = full.map((i) => ({ i, ...shape(i.asset) })).sort((a, b) => a.taken.localeCompare(b.taken) || (a.i.id < b.i.id ? -1 : 1));
   const room = roomIn(space), all = arrangements(order, room.w, room.h);
+  for (const a of all) a.price += 0.5 * a.boxes.filter((box, n) => onFold(keepFaces({ ...order[n].i, ...moved(box, room), r: 0 }), key)).length;
+  all.sort((a, b) => a.price - b.price);
   if (!all.length) return toast('These photos do not fit on this page');
   const good = all.filter((a) => a.price < all[0].price + 0.5).slice(0, 12);
   const what = [project.id, key, $('side').value, ...order.map((o) => o.i.id)].join();
   tried = { what, n: tried.what === what ? (tried.n + 1) % good.length : 0 };
-  good[tried.n].boxes.forEach((box, n) => Object.assign(order[n].i, moved(box, room), { r: 0 }));
+  good[tried.n].boxes.forEach((box, n) => keepFaces(Object.assign(order[n].i, moved(box, room), { r: 0 })));
   spread().items = items().filter((i) => i.asset || !here.includes(i));
   selected.clear(); cropping = null;
   commit();
   toast(good.length > 1 ? `Layout ${tried.n + 1} of ${good.length}. Click again for the next one.` : 'This is the only good layout for these photos');
 };
-$('autofill').onclick = () => {
+$('autofill').onclick = guarded(async () => {
+  const mine = project;
+  await knowPhotos();
+  if (mine !== project || $('editor').hidden) return; // another album was opened meanwhile
   const used = usage(), queue = project.photos.filter((p) => !used.get(p.id)).sort((a, b) => a.taken.localeCompare(b.taken));
   const pages = [];
   for (let k = 0; k <= Number(lastKey()); k += 2) for (const side of ['left', 'right']) {
@@ -587,15 +669,33 @@ $('autofill').onclick = () => {
     if (hasSide(String(k), side) && !list.some((i) => { const b = bounds(i); return b.x < space.x + space.w - 0.5 && b.r > space.x + 0.5; })) pages.push([String(k), roomIn(space)]);
   }
   if (!queue.length || !pages.length) return toast(queue.length ? 'There are no empty pages left' : 'Add photos from Noodle first; every photo here is already used');
-  const plan = divide(queue.map((p) => shape(p.id)), pages.length, pages[0][1].w, pages[0][1].h);
+  const all = chapters(queue.map((p) => ({ ...shape(p.id), ...details.get(p.id), id: p.id, day: dayOf(p.id) })), Math.floor(pages.length / 3));
+  if (!all) return fillPages(queue, pages);
+  $('chapters').replaceChildren(...all.map((c) => el('li', {}, el('strong', { textContent: c.name || dates(c.from, c.to) }), ` ${[c.name && dates(c.from, c.to), `${c.photos.length} photo${c.photos.length === 1 ? '' : 's'}`].filter(Boolean).join(', ')}`)));
+  $('fill-chapters').onclick = () => { $('filling').close(); fillPages(queue, pages, all); };
+  $('fill-plain').onclick = () => { $('filling').close(); fillPages(queue, pages); };
+  $('filling').showModal();
+});
+$('fill-cancel').onclick = () => $('filling').close();
+function fillPages(queue, pages, all) {
+  const { w, h } = pages[0][1], plan = [];
+  if (all) {
+    const got = share(all.map((c) => c.photos.length), pages.length - all.length);
+    all.forEach((c, n) => plan.push(c, ...divide(c.photos, got[n], w, h)));
+  } else plan.push(...divide(queue.map((p) => shape(p.id)), pages.length, w, h));
   plan.forEach((list, n) => {
-    const [k, room] = pages[n];
-    for (const { photo, box } of list) project.spreads[k].items.push(makePhoto(photo.id, moved(box, room)));
+    const [k, room] = pages[n], to = project.spreads[k].items;
+    if (Array.isArray(list)) return list.forEach(({ photo, box }) => to.push(keepFaces(makePhoto(photo.id, moved(box, room)), k)));
+    const when = dates(list.from, list.to), title = { ...makeText({ ...room, y: round(room.y + room.h * 0.3) }), ...styled('title'), align: 'center', valign: 'bottom', text: list.name || when };
+    const line = title.size * 25.4 / 72 * 1.2;
+    for (let n = 1; n <= 4; n++) { title.h = round(line * n + 1); if (!overflows(title)) break; }
+    to.push(title);
+    if (list.name && when) to.push({ ...makeText({ ...room, y: round(title.y + title.h + 4), h: 12 }), ...styled('text'), align: 'center', text: when });
   });
   commit();
-  const placed = plan.flat().length, left = queue.length - placed;
+  const placed = plan.filter(Array.isArray).flat().length, left = queue.length - placed;
   toast(left ? `Placed ${placed} photos; ${left} did not fit` : `Placed ${placed} photos. Change anything you like, or undo.`);
-};
+}
 
 /* ---------- Saved layouts ---------- */
 const showLayouts = guarded(async () => {
@@ -645,6 +745,7 @@ function applyLayout(layout) {
     return { ...box, id: old.id, ...(i.type === 'photo' ? { asset: old.asset, adjust: old.adjust, fx: old.fx, fy: old.fy, zoom: old.zoom } : { text: old.text }) };
   });
   const gone = new Set(here.filter((i) => (i.type === 'photo' && !i.asset) || made.some((m) => m.id === i.id)));
+  for (const i of made) if (i.type === 'photo') keepFaces(i);
   spread().items = [...items().filter((i) => !gone.has(i)), ...made];
   selected.clear(); cropping = null;
   $('layouts').close();
@@ -856,6 +957,7 @@ function panelFor(list) {
   }
   const photos = list.filter((i) => i.type === 'photo' && i.asset), texts = list.filter((i) => i.type === 'text');
   if (list.length > 1 && texts.length) parts.push(...stylePanel(texts));
+  if (photos.length) parts.push(...captionPanel(photos));
   if (list.length > 1 && photos.length) parts.push(adjustPanel(`Adjust ${photos.length} photo${photos.length > 1 ? 's' : ''}`, photos));
   parts.push(el('h3', { textContent: 'Order' }),
     row(button('To front', () => restack('front')), button('Forward', () => restack('up'))),
@@ -915,6 +1017,7 @@ function itemPanel(i) {
     if (i.asset) {
       const sharp = dpi(bled(i));
       if (sharp) parts.push(el('p', { className: sharp < 150 ? 'warn' : '', textContent: `${Math.round(sharp)} dpi${sharp < 150 ? ': may look blurry in print' : ''}` }));
+      if (better(i, key)) parts.push(button('Keep faces in view', () => { keepFaces(i); commit(); }));
       parts.push(field('Zoom', 'range', i.zoom, (v) => { i.zoom = v; }, { min: 1, max: 5, step: 0.01 }),
         field('Move across', 'range', i.fx, (v) => { i.fx = v; }, { min: 0, max: 1, step: 0.01 }),
         field('Move down', 'range', i.fy, (v) => { i.fy = v; }, { min: 0, max: 1, step: 0.01 }),
@@ -978,6 +1081,9 @@ function pagePanel() {
     parts.push(row(a, b));
   }
   if (guides().x.length + guides().y.length) parts.push(button('Remove all guides', () => { guides().x = []; guides().y = []; commit(); }));
+  const cut = allPhotos().filter(([i, k]) => better(i, k));
+  if (cut.length) parts.push(button(`Keep faces in view (${cut.length} photo${cut.length === 1 ? '' : 's'})`, () => { for (const [i, k] of cut) keepFaces(i, k); commit(); }, 'Moves these photos in their frames, on all pages'));
+  if (details.size && [...details.values()].every((d) => !d.faces)) parts.push(el('p', { textContent: 'To keep faces in view, give the API key in Noodle the permission face.read.' }));
   const wipe = button('Clear these pages', () => { spread().items = []; commit(); });
   wipe.disabled = !items().length;
   parts.push(wipe);
@@ -1131,6 +1237,7 @@ $('take').onclick = () => {
   project.photos.sort((a, b) => a.taken.localeCompare(b.taken));
   $('picker').close();
   commit();
+  checkPhotos();
 };
 
 /* ---------- Artwork ---------- */
@@ -1255,9 +1362,10 @@ function overflows(i) {
   node.remove();
   return over;
 }
-function problems() {
-  const found = [], blank = [], credits = new Map();
-  const title = (k) => (k === 'cover' ? 'Cover' : `Page${label(k).includes('–') ? 's' : ''} ${label(k)}`);
+const title = (k) => (k === 'cover' ? 'Cover' : `Page${label(k).includes('–') ? 's' : ''} ${label(k)}`);
+const nameOf = (asset) => (info(asset)?.name ? `“${info(asset).name}”` : 'a photo');
+function problems(light = []) {
+  const found = [], blank = [], credits = new Map(), first = new Map();
   for (const k of order()) {
     const { items: list, background } = project.spreads[k], size = sheetSize(k);
     const add = (text, item) => found.push({ text: `${title(k)}: ${text}`, page: k, item });
@@ -1270,7 +1378,17 @@ function problems() {
     for (const [side, image] of Object.entries(background.images)) picture(backdrop(k, side), 'the background image');
     for (const i of list) {
       if (i.type === 'photo' && !i.asset) add('an empty photo frame will be left out', i.id);
-      else if (i.type === 'photo') picture(bled(i, k), info(i.asset)?.name ? `“${info(i.asset).name}”` : 'a photo', i.id);
+      else if (i.type === 'photo') {
+        const name = nameOf(i.asset), faces = facesIn(i, k);
+        picture(bled(i, k), name, i.id);
+        if (faces.some((f) => f.seen > 0.1 && f.seen < 0.85)) add(`a face in ${name} is cut off`, i.id);
+        if (onFold(i, k)) add(`a face in ${name} is on the ${k === 'cover' ? 'spine' : 'fold'}`, i.id);
+        // The cover often repeats a photo from the book, and artwork is meant to be repeated.
+        if (k !== 'cover' && !artwork(i.asset)) {
+          if (first.has(i.asset)) add(first.get(i.asset) === k ? `${name} is used twice` : `${name} is also on ${title(first.get(i.asset)).toLowerCase()}`, i.id);
+          else first.set(i.asset, k);
+        }
+      }
       else if (i.type === 'text' && i.text.trim()) {
         const b = bounds(i), name = `the text “${i.text.trim().slice(0, 30)}”`;
         if (i.text === 'Your text' || i.text === 'Caption') add(`${name} is still the example`, i.id);
@@ -1285,6 +1403,10 @@ function problems() {
         if (k === 'cover') add('still empty'); else blank.push([k, Number(k) + (side === 'right' ? 1 : 0)]);
       }
     }
+  }
+  for (const l of light) {
+    const [part, colour] = l.white > l.black ? [l.white, 'white'] : [l.black, 'black'];
+    found.push({ text: `${title(l.page)}: the adjustment makes ${Math.round(part * 100)}% of ${nameOf(l.asset)} completely ${colour}`, page: l.page, item: l.item });
   }
   const runs = []; // 1, 2, 3, 5 reads as 1–3, 5
   for (const [, n] of blank) { if (runs.at(-1)?.[1] === n - 1) runs.at(-1)[1] = n; else runs.push([n, n]); }
@@ -1303,8 +1425,13 @@ function visit({ page, item, asset }) {
 }
 const showProblems = (list) => $('warnings').replaceChildren(...list.map((w) => el('li', {}, typeof w === 'string' ? w : el('button', { className: 'link', textContent: w.text, title: 'Show it on the page', onclick: () => visit(w) }))));
 $('export').onclick = guarded(async () => {
+  const mine = project;
   await flush();
-  const found = problems();
+  toast('Checking the album…');
+  const [light] = await Promise.all([api(`projects/${project.id}/light`).catch(() => []), knowPhotos()]);
+  $('toast').hidden = true;
+  if (mine !== project || $('editor').hidden) return;
+  const found = problems(light);
   if (!found.length) return runExport();
   $('exporting-product').textContent = project.product ? `Product: ${project.product}` : '';
   $('progress').textContent = `${found.length} thing${found.length > 1 ? 's' : ''} to check first. Click one to go to it.`;

@@ -183,6 +183,10 @@ dialog::backdrop { background:#0008 }
 .note p { margin:4px 0 8px; white-space:pre-wrap; overflow-wrap:anywhere }
 #panel .note p { color:var(--ink) }
 .note.done p { text-decoration:line-through; color:var(--soft) }
+#filling { width:min(540px,94vw) }
+#filling h2 { margin:0 0 10px }
+#chapters { max-height:45vh; overflow:auto; padding-left:22px }
+#chapters li { margin-bottom:4px }
 #sharing { width:min(620px,94vw) }
 #sharing h2 { margin:0 0 10px }
 #sharing .actions { margin-top:16px }

@@ -107,6 +107,7 @@ const open = guarded(async (id) => {
   project.styles ||= clone(STYLES);
   notes = []; loadNotes();
   snapshot = state();
+  aim();
   loadFonts();
   $('home').hidden = true;
   $('editor').hidden = false;
@@ -1220,7 +1221,9 @@ function drawTray() {
   }));
 }
 $('unused').onchange = drawTray;
-function show(k) { settle(); key = k; selected.clear(); cropping = null; $('side').value = hasSide(k, 'left') ? 'left' : 'right'; drawAll(); }
+/* Point the layout tools at a page that is printed. */
+function aim() { $('side').value = hasSide(key, 'left') ? 'left' : 'right'; }
+function show(k) { settle(); key = k; selected.clear(); cropping = null; aim(); drawAll(); }
 const stripCache = new Map();
 function drawStrip() {
   const nodes = order().map((k) => {
@@ -1533,7 +1536,7 @@ function visit({ page, item, asset }) {
   const k = page ?? Object.keys(project.spreads).find(uses);
   if (!project.spreads[k]) return;
   $('exporting').close();
-  key = k; cropping = null;
+  key = k; cropping = null; aim();
   selected = new Set(items().filter((i) => (item ? i.id === item : asset && i.asset === asset)).map((i) => i.id));
   drawAll();
 }

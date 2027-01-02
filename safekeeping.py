@@ -12,7 +12,7 @@ KEEP = 30 * DAY
 DESIGN = ('name', 'photos', 'adjust', 'guides', 'styles', 'spreads')  # what going back restores
 MAX_FILE = 300 * 1024 * 1024
 ID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
-MEMBER = re.compile(rf'layouts\.json|({ID})/(project\.json|template\.mcfx|versions/\d{{1,12}}\.json|'
+MEMBER = re.compile(rf'layouts\.json|({ID})/(project\.json|template\.mcfx|comments\.json|versions/\d{{1,12}}\.json|'
                     rf'art/{ID}\.(?:json|jpg|png|preview\.webp|thumbnail\.webp))')
 
 
@@ -52,7 +52,7 @@ def discard(folder, trash):
     trash.mkdir(exist_ok=True)
     for path in [folder / 'prints', *folder.glob('work-*')]:
         shutil.rmtree(path, ignore_errors=True)
-    for path in folder.glob('export.*'):
+    for path in [*folder.glob('export.*'), *folder.glob('share.json')]:  # the link stops working
         path.unlink()
     write(folder / 'project.json', {**read(folder / 'project.json'), 'deleted': time.time()})
     folder.rename(trash / folder.name)
@@ -85,7 +85,8 @@ def pack(projects, target):
             out.write(layouts, layouts.name, zipfile.ZIP_DEFLATED)
         for project in sorted(projects.glob('*/project.json')):
             folder = project.parent
-            for path in [project, folder / 'template.mcfx', *folder.glob('versions/*.json'),
+            for path in [project, folder / 'template.mcfx', *folder.glob('comments.json'),
+                         *folder.glob('versions/*.json'),
                          *folder.glob('art/*')]:
                 name = path.relative_to(projects).as_posix()
                 if MEMBER.fullmatch(name):

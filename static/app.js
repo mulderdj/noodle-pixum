@@ -1,16 +1,8 @@
-import { SLIDERS, combine, filter, tidy } from './adjust.js';
-
-const $ = (id) => document.getElementById(id);
+import { SLIDERS, combine, tidy } from './adjust.js';
+import { artist, el } from './draw.js';
 import { GAP, MARGIN, arrangements, divide } from './layouts.js';
 
-const el = (tag, props = {}, ...kids) => {
-  const node = document.createElement(tag);
-  const { style, ...rest } = props;
-  Object.assign(node, rest);
-  Object.assign(node.style, style);
-  node.append(...kids);
-  return node;
-};
+const $ = (id) => document.getElementById(id);
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const round = (v) => Math.round(v * 100) / 100;
 const uid = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -18,6 +10,10 @@ const clone = (v) => JSON.parse(JSON.stringify(v));
 
 const me = uid();
 let project, key = '0', selected = new Set(), cropping = null, clipboard = [];
+const { sheetSize, hasSide, area, order, label, artwork, info, aspect, cover, bleed, bled, backdrop, drawItem, drawSheet, pageOf } = artist({
+  album: () => project, page: () => key, source: (asset, size) => source(asset, size),
+  resized: () => { snapshot = state(); touch(); draw(); },
+});
 let past = [], future = [], snapshot = '', dirty = false, saving = null, saveTimer, scale = 1;
 
 async function api(path, options) {
@@ -107,6 +103,7 @@ const open = guarded(async (id) => {
   await Promise.race([checkPhotos(), new Promise((done) => setTimeout(done, 1500))]);
   project.guides ||= { pages: { x: [], y: [] }, cover: { x: [], y: [] } };
   project.styles ||= clone(STYLES);
+  notes = []; loadNotes();
   snapshot = state();
   $('home').hidden = true;
   $('editor').hidden = false;
@@ -125,12 +122,6 @@ const spread = () => project.spreads[key];
 const items = () => spread().items;
 const chosen = () => items().filter((i) => selected.has(i.id));
 const lastKey = () => String(Math.max(...Object.keys(project.spreads).filter((k) => k !== 'cover').map(Number)));
-const sheetSize = (k = key) => k === 'cover'
-  ? { w: project.book.coverWidth, h: project.book.coverHeight }
-  : { w: project.book.width * 2, h: project.book.height };
-/* The inside of the cover is not printed: no left half on the first spread, no right half on the last. */
-const hasSide = (k, side) => k === 'cover' || (side === 'left' ? k !== '0' : Number(k) + 1 <= project.book.pages);
-
 function commit() {
   const now = state();
   if (now !== snapshot) {
@@ -203,8 +194,6 @@ const look = { borderWidth: 0, borderColor: '#ffffff', radius: 0, opacity: 1, sh
 const makePhoto = (asset, box) => ({ id: uid(), type: 'photo', asset, fx: 0.5, fy: 0.5, zoom: 1, r: 0, ...look, ...box });
 const makeText = (box) => ({ id: uid(), type: 'text', text: 'Your text', font: 'Arial', size: 18, color: '#000000', align: 'left', valign: 'top', bold: false, italic: false, r: 0, ...box });
 const makeShape = (box) => ({ id: uid(), type: 'shape', color: '#c9d8d2', r: 0, ...look, ...box });
-const artwork = (asset) => project.art.find((a) => a.id === asset);
-const info = (asset) => project.photos.find((p) => p.id === asset) || artwork(asset);
 const source = (asset, size) => (artwork(asset) ? `api/projects/${project.id}/art/${asset}?size=${size}` : `api/image/${asset}?size=${size}&v=${versions.get(asset) || ''}`);
 /* Changes made in Noodle give a photo a new version, and so a new address. */
 const versions = new Map();
@@ -230,25 +219,8 @@ async function checkPhotos() {
     drawAll();
   } catch { /* Noodle is unreachable: keep showing what we have. */ } finally { checking = false; }
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden && project && !$('editor').hidden) checkPhotos(); });
-/* A photo's own adjustment plus the whole book's, as a CSS filter. Artwork only has its own. */
-const tuned = (i, long) => filter(combine(i.adjust, artwork(i.asset) ? null : project.adjust), long);
-const aspect = (asset) => { const p = info(asset); return p?.w && p?.h ? p.w / p.h : 1.5; };
+document.addEventListener('visibilitychange', () => { if (!document.hidden && project && !$('editor').hidden) { checkPhotos(); loadNotes(); } });
 const dpi = (i) => { const p = info(i.asset); return p?.w ? 25.4 * Math.min(p.w / i.w, p.h / i.h) / i.zoom : null; };
-/* Size of the full photo behind its frame, in mm. */
-const cover = (i) => { const a = aspect(i.asset), w = Math.max(i.w, i.h * a) * i.zoom; return { w, h: w / a }; };
-
-/* What lies on the edge of the sheet runs on past it, because the printer cuts there. exporter.py does the same. */
-const bleed = (k) => (k === 'cover' ? 10 : 3);
-function bled(i, k = key) {
-  if (i.type === 'text' || i.r % 360 || i.radius) return i;
-  const size = sheetSize(k), by = bleed(k);
-  const from = (v) => (v >= -by && v <= 0.5 ? -by : v), to = (v, edge) => (v >= edge - 0.5 && v <= edge + by ? edge + by : v);
-  const x = from(i.x), y = from(i.y);
-  return { ...i, x, y, w: to(i.x + i.w, size.w) - x, h: to(i.y + i.h, size.h) - y };
-}
-/* A background image together with the box it fills. */
-const backdrop = (k, side) => ({ ...bled({ ...area(k, side), r: 0 }, k), ...project.spreads[k].background.images[side] });
 function setBackdrop(i, side) {
   const { images } = spread().background;
   if (side === 'both') { delete images.left; delete images.right; } else delete images.both;
@@ -256,66 +228,6 @@ function setBackdrop(i, side) {
   spread().items = items().filter((n) => n !== i);
   selected.clear(); cropping = null;
   commit();
-}
-
-function drawItem(item, s, size, k = key) {
-  const i = bled(item, k);
-  const node = el('div', { className: 'item', style: {
-    left: `${i.x * s}px`, top: `${i.y * s}px`, width: `${i.w * s}px`, height: `${i.h * s}px`, transform: `rotate(${i.r}deg)` } });
-  node.dataset.id = i.id;
-  if (i.type === 'text') {
-    node.append(el('div', { className: 'text', textContent: i.text, style: {
-      fontFamily: `"${i.font}", sans-serif`, fontSize: `${i.size * 25.4 / 72 * s}px`, color: i.color, textAlign: i.align,
-      fontWeight: i.bold ? 700 : 400, fontStyle: i.italic ? 'italic' : 'normal',
-      justifyContent: { top: 'flex-start', middle: 'center', bottom: 'flex-end' }[i.valign] } }));
-    return node;
-  }
-  const clip = el('div', { className: 'clip', style: { borderRadius: `${i.radius * s}px` } });
-  node.style.borderRadius = clip.style.borderRadius;
-  node.style.opacity = i.opacity;
-  const shadows = [];
-  if (i.borderWidth) shadows.push(`0 0 0 ${i.borderWidth * s}px ${i.borderColor}`);
-  if (i.shadow) shadows.push(`${s}px ${s}px ${1.5 * s}px ${i.borderWidth * s}px #0005`);
-  node.style.boxShadow = shadows.join(',');
-  if (i.type === 'shape') clip.style.background = i.color;
-  else if (!i.asset) { node.classList.add('empty'); if (size === 'preview') clip.textContent = 'Drop a photo here'; }
-  else {
-    const full = cover(i);
-    clip.append(el('img', { src: source(i.asset, size), alt: info(i.asset)?.name || '', draggable: false, style: {
-      width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px`, filter: tuned(i, Math.max(full.w, full.h) * s) },
-    onload() {
-      const p = info(i.asset), real = this.naturalWidth / this.naturalHeight;
-      // Trust the picture over missing or unrotated metadata.
-      if (p && Math.abs(aspect(i.asset) / real - 1) > 0.02) {
-        if (p.w && Math.abs(p.h / p.w / real - 1) < 0.02) [p.w, p.h] = [p.h, p.w];
-        else { p.w = this.naturalWidth; p.h = this.naturalHeight; }
-        snapshot = state(); touch(); draw();
-      }
-    } }));
-  }
-  node.append(clip);
-  return node;
-}
-function drawSheet(k, s, size) {
-  const { w, h } = sheetSize(k), { background, items: list } = project.spreads[k];
-  const sheet = el('div', { className: 'sheet', style: { width: `${w * s}px`, height: `${h * s}px` } });
-  for (const side of k === 'cover' ? ['left'] : ['left', 'right']) {
-    if (!background[side]) continue;
-    const i = bled({ ...area(k, k === 'cover' ? 'both' : side), r: 0 }, k);
-    sheet.append(el('div', { className: 'ground', style: { background: background[side], left: `${i.x * s}px`, top: `${i.y * s}px`, width: `${i.w * s}px`, height: `${i.h * s}px` } }));
-  }
-  for (const side of ['left', 'right', 'both']) {
-    if (!background.images[side]) continue;
-    const i = backdrop(k, side), full = cover(i);
-    sheet.append(el('div', { className: 'ground', style: { left: `${i.x * s}px`, top: `${i.y * s}px`, width: `${i.w * s}px`, height: `${i.h * s}px`, opacity: i.opacity, overflow: 'hidden' } },
-      el('img', { src: source(i.asset, size), alt: '', draggable: false, style: {
-        width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px`, filter: tuned(i, Math.max(full.w, full.h) * s) } })));
-  }
-  sheet.append(...list.map((i) => drawItem(i, s, size, k)));
-  for (const side of ['left', 'right']) {
-    if (!hasSide(k, side)) sheet.append(el('div', { className: 'dead', textContent: size === 'preview' ? 'Inside of the cover\n(not printed)' : '', style: { [side]: 0, width: '50%', whiteSpace: 'pre' } }));
-  }
-  return sheet;
 }
 
 /* ---------- Canvas ---------- */
@@ -348,8 +260,25 @@ function draw() {
     const asset = e.dataTransfer.getData('text/plain');
     if (info(asset)) placePhoto(asset, point(e), hit(e));
   };
+  // Pointers select in press(); focus is for the keyboard.
+  sheet.onmousedown = (e) => e.preventDefault();
+  for (const n of sheet.querySelectorAll('.item')) reach(n, items().find((i) => i.id === n.dataset.id));
+  const was = document.activeElement?.closest('#canvas .item')?.dataset.id;
   $('canvas').replaceChildren(sheet);
   drawOverlay();
+  if (was) (sheet.querySelector(`[data-id="${was}"]`) || $('stage')).focus({ preventScroll: true });
+}
+/* Let the Tab key select an item. */
+function reach(node, i) {
+  node.tabIndex = 0;
+  node.setAttribute('role', 'button');
+  node.ariaLabel = i.type === 'text' ? `Text: ${i.text.slice(0, 60)}` : i.type === 'shape' ? 'Colour block' : i.asset ? `Photo ${info(i.asset)?.name || ''}` : 'Empty frame';
+  node.onfocus = () => {
+    if (selected.has(i.id)) return;
+    selected = new Set([i.id]); cropping = null;
+    drawOverlay(); drawPanel();
+  };
+  return node;
 }
 function mark(item) {
   for (const n of sheet.querySelectorAll('.item')) n.classList.toggle('drop', item?.type === 'photo' && n.dataset.id === item.id);
@@ -373,7 +302,8 @@ function pullGuide(e, axis, n = guides()[axis].length) {
 function ruler(axis) {
   const size = sheetSize()[axis === 'x' ? 'w' : 'h'], turn = axis === 'x' ? '90deg' : '180deg';
   const node = el('div', { className: `ruler ${axis}`, title: 'Drag a guide from here onto the page', style: { backgroundImage: `repeating-linear-gradient(${turn}, currentColor 0 1px, transparent 1px ${10 * scale}px)` } });
-  for (let at = 50; at < size; at += 50) node.append(el('span', { textContent: at, style: { [axis === 'x' ? 'left' : 'top']: `${at * scale}px` } }));
+  const step = scale < 1.2 ? 100 : 50;
+  for (let at = step; at < size; at += step) node.append(el('span', { textContent: at, style: { [axis === 'x' ? 'left' : 'top']: `${at * scale}px` } }));
   // The top ruler gives lines that lie flat, the left one gives upright lines.
   node.onpointerdown = (e) => pullGuide(e, axis === 'x' ? 'y' : 'x');
   return node;
@@ -407,7 +337,7 @@ function drawOverlay(snaps = []) {
   }
 }
 function refresh(list, snaps) {
-  for (const i of list) sheet.querySelector(`[data-id="${i.id}"]`)?.replaceWith(drawItem(i, scale, 'preview'));
+  for (const i of list) sheet.querySelector(`[data-id="${i.id}"]`)?.replaceWith(reach(drawItem(i, scale, 'preview'), i));
   drawOverlay(snaps);
 }
 const point = (e) => { const r = sheet.getBoundingClientRect(); return { x: (e.clientX - r.left) / scale, y: (e.clientY - r.top) / scale }; };
@@ -596,10 +526,6 @@ const LAYOUTS = {
   '6 grid': { cells: grid(2, 3) },
   '9 grid': { cells: grid(3, 3) },
 };
-function area(k, side) {
-  const { w, h } = sheetSize(k);
-  return side === 'both' ? { x: 0, y: 0, w, h } : { x: side === 'left' ? 0 : w / 2, y: 0, w: w / 2, h };
-}
 function cells(layout, space) {
   const margin = layout.bleed ? 0 : MARGIN, gap = layout.bleed ? 0 : GAP;
   const fit = ([x, y, w, h]) => ({
@@ -725,8 +651,48 @@ function applyLayout(layout) {
   commit();
 }
 
+/* ---------- Sharing and comments ---------- */
+let notes = [], secret = null;
+const loadNotes = guarded(async () => {
+  const mine = project, found = await api(`projects/${mine.id}/share`);
+  if (mine !== project) return;
+  const changed = JSON.stringify(notes) !== JSON.stringify(found.comments);
+  secret = found.secret; notes = found.comments;
+  if (changed && !$('editor').hidden) { drawStrip(); if (!selected.size) drawPanel(); }
+  if ($('sharing').open) drawSharing();
+});
+const noteNode = (n, where) => el('div', { className: `note${n.done ? ' done' : ''}` },
+  el('strong', { textContent: n.name || 'Someone' }), el('small', { textContent: ` ${new Date(n.at * 1000).toLocaleString()}` }),
+  el('p', { textContent: n.text }),
+  row(...(where ? [button(where, () => { $('sharing').close(); show(pageOf(n)); })] : []),
+    button(n.done ? 'Not done' : 'Done', guarded(async () => { await api(`projects/${project.id}/comments/${n.id}?done=${!n.done}`, { method: 'POST' }); await loadNotes(); })),
+    button('Delete', guarded(async () => {
+      if (!confirm('Delete this comment?')) return;
+      await api(`projects/${project.id}/comments/${n.id}`, { method: 'DELETE' });
+      await loadNotes();
+    }))));
+function drawSharing() {
+  $('link-on').hidden = !secret;
+  $('link-off').hidden = !!secret;
+  $('link').value = secret ? new URL(`share/${project.id}/${secret}/`, document.baseURI).href : '';
+  $('link-local').hidden = !/^(localhost|127\.|\[::1)/.test(location.hostname);
+  $('notes').replaceChildren(...[...notes].sort((a, b) => a.done - b.done || b.at - a.at).map((n) => noteNode(n, label(pageOf(n)) === 'Cover' ? 'Cover' : `Pages ${label(pageOf(n))}`)));
+  if (!notes.length) $('notes').append(el('p', { textContent: 'No comments yet.' }));
+}
+$('share').onclick = guarded(async () => { await flush(); await loadNotes(); drawSharing(); $('sharing').showModal(); });
+$('sharing-close').onclick = () => $('sharing').close();
+$('link-make').onclick = guarded(async () => { await api(`projects/${project.id}/share`, { method: 'POST' }); await loadNotes(); });
+$('link-stop').onclick = guarded(async () => {
+  if (!confirm('Stop sharing? The link stops working for everyone. The comments stay here.')) return;
+  await api(`projects/${project.id}/share`, { method: 'DELETE' });
+  await loadNotes();
+});
+$('link-copy').onclick = () => {
+  $('link').select(); // the clipboard API only works on localhost and https
+  toast(document.execCommand('copy') ? 'Link copied' : 'Copy the selected link yourself');
+};
+
 /* ---------- All pages ---------- */
-const order = () => ['cover', ...Object.keys(project.spreads).filter((k) => k !== 'cover').sort((a, b) => a - b)];
 const movable = (k) => k !== 'cover' && hasSide(k, 'left') && hasSide(k, 'right');
 /* Take a spread out and put it in the place of another; those in between shift along. */
 function reorder(from, to) {
@@ -874,7 +840,12 @@ function paste(list, offset = 5) {
 function drawPanel() {
   const panel = $('panel'), list = chosen(), shown = panel.querySelector('.adjust');
   if (shown) adjustOpen = shown.open;
-  if (!list.length) return panel.replaceChildren(...pagePanel());
+  const at = panel.contains(document.activeElement) ? controls().indexOf(document.activeElement) : -1;
+  panel.replaceChildren(...panelFor(list));
+  if (at >= 0) controls()[at]?.focus({ preventScroll: true });
+}
+function panelFor(list) {
+  if (!list.length) return pagePanel();
   const parts = [];
   if (list.length === 1) parts.push(...itemPanel(list[0]));
   else {
@@ -890,7 +861,7 @@ function drawPanel() {
     row(button('To front', () => restack('front')), button('Forward', () => restack('up'))),
     row(button('To back', () => restack('back')), button('Backward', () => restack('down'))),
     row(button('Duplicate', () => paste(list), 'Ctrl+D'), button('Delete', remove, 'Delete')));
-  panel.replaceChildren(...parts);
+  return parts;
 }
 let adjustOpen = false, copied = null;
 const SHOWN = { exposure: 'Exposure', contrast: 'Contrast', shadows: 'Shadows', highlights: 'Highlights', warmth: 'Warmth', saturation: 'Saturation', sharpness: 'Sharpness' };
@@ -973,7 +944,7 @@ function moveSpread(by) {
   commit();
 }
 function pagePanel() {
-  const parts = [el('h3', { textContent: label(key) })], ground = spread().background;
+  const parts = [el('h3', { textContent: label(key) }), ...notes.filter((n) => pageOf(n) === key).map((n) => noteNode(n))], ground = spread().background;
   for (const side of key === 'cover' ? ['left'] : ['left', 'right']) {
     if (!hasSide(key, side)) continue;
     const name = key === 'cover' ? 'Cover colour' : `${side === 'left' ? 'Left' : 'Right'} page colour`;
@@ -1051,21 +1022,18 @@ function drawTray() {
   }));
 }
 $('unused').onchange = drawTray;
-function label(k) {
-  if (k === 'cover') return 'Cover';
-  const n = Number(k);
-  return [n, n + 1].filter((p) => p >= 1 && p <= project.book.pages).join('–');
-}
 function show(k) { key = k; selected.clear(); cropping = null; $('side').value = hasSide(k, 'left') ? 'left' : 'right'; drawAll(); }
 const stripCache = new Map();
 function drawStrip() {
   const nodes = order().map((k) => {
     const spread = project.spreads[k], uses = [...spread.items, ...Object.values(spread.background.images)];
-    const now = JSON.stringify([project.id, spread, k, project.adjust, uses.map((i) => versions.get(i.asset))]);
+    const open = notes.filter((n) => !n.done && pageOf(n) === k).length;
+    const now = JSON.stringify([project.id, spread, k, open, project.adjust, uses.map((i) => versions.get(i.asset))]);
     let node = stripCache.get(k);
     if (node?.now !== now) {
       node = el('button', { onclick: () => show(k) },
         drawSheet(k, 62 / sheetSize(k).h, 'thumbnail'), label(k));
+      if (open) node.append(el('b', { textContent: open, title: `${open} comment${open === 1 ? '' : 's'}` }));
       node.now = now;
       stripCache.set(k, node);
     }
@@ -1086,6 +1054,19 @@ $('zoom').oninput = draw;
 new ResizeObserver(() => { if (project && !$('editor').hidden) draw(); }).observe($('stage'));
 
 /* ---------- Keyboard ---------- */
+/* The panel is drawn again after each change, so put the focus back, or on with Tab. */
+const controls = () => [...$('panel').querySelectorAll('input, select, textarea, button, summary')].filter((n) => !n.disabled && n.checkVisibility());
+$('panel').addEventListener('keydown', (e) => {
+  const at = controls().indexOf(e.target);
+  if (e.key === 'Escape' && selected.size === 1) {
+    e.stopPropagation();
+    e.target.blur();
+    sheet.querySelector(`[data-id="${[...selected][0]}"]`)?.focus();
+  } else if (e.key === 'Tab' && at >= 0) setTimeout(() => {
+    const now = document.activeElement;
+    if (now === document.body || (now !== e.target && controls().indexOf(now) === at)) controls()[at + (e.shiftKey ? -1 : 1)]?.focus();
+  });
+});
 document.addEventListener('keydown', (e) => {
   if ($('editor').hidden || document.querySelector('dialog[open]') || e.target.closest('input, textarea, select')) return;
   const mod = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
@@ -1098,6 +1079,7 @@ document.addEventListener('keydown', (e) => {
   else if (mod && k === 'v' && clipboard.length) paste(clipboard);
   else if (mod && k === 'd' && selected.size) paste(chosen());
   else if ((k === 'delete' || k === 'backspace') && selected.size) remove();
+  else if (k === 'enter' && e.target.closest('#canvas .item')) controls()[0]?.focus();
   else if (k === 'escape') { if (cropping) cropping = null; else selected.clear(); drawOverlay(); drawPanel(); }
   else if (step && selected.size) {
     const by = e.shiftKey ? 10 : 1;

@@ -177,8 +177,50 @@ dialog::backdrop { background:#0008 }
 #found small { padding:4px 8px; color:var(--soft); background:var(--surface); overflow:hidden; text-overflow:ellipsis }
 #more, #found-more { margin:12px auto }
 #toast { position:fixed; left:50%; bottom:24px; transform:translateX(-50%); background:#2d2e31; color:#fff; padding:12px 20px; border-radius:16px; z-index:9; max-width:90vw; box-shadow:var(--shadow) }
+.note { padding:10px 12px; border-radius:12px; background:var(--hover) }
+.note + .note { margin-top:8px }
+.note small { color:var(--soft) }
+.note p { margin:4px 0 8px; white-space:pre-wrap; overflow-wrap:anywhere }
+#panel .note p { color:var(--ink) }
+.note.done p { text-decoration:line-through; color:var(--soft) }
+#sharing { width:min(620px,94vw) }
+#sharing h2 { margin:0 0 10px }
+#sharing .actions { margin-top:16px }
+#link-row { display:flex; flex-wrap:wrap; gap:8px }
+#link { flex:1 1 240px }
+#notes { max-height:40vh; overflow:auto }
+#strip button { position:relative }
+#strip b { position:absolute; top:2px; right:2px; min-width:18px; padding:0 5px; border-radius:9px; background:var(--warn); color:var(--surface); font-size:11px; line-height:18px }
+#canvas .item:focus-visible { outline:3px solid var(--accent); outline-offset:3px }
+
+#shared { padding:16px max(16px,calc(50vw - 600px)) 60px }
+#shared header p { color:var(--soft) }
+#shared h1 { margin:8px 0; overflow-wrap:anywhere }
+#shared section { margin:0 0 36px }
+#shared h2 { font-size:16px; margin:0 0 8px }
+#shared .paper { margin:0 auto 12px; background:#fff; box-shadow:0 4px 24px rgb(40 55 95 / .18) }
+#shared .sheet { pointer-events:none }
+#shared summary { cursor:pointer; padding:8px 0; color:var(--accent); font-weight:500 }
+#shared form { display:grid; gap:8px; max-width:520px }
+#shared textarea { min-height:80px; resize:vertical }
+#shared form span { margin-left:10px }
+
+@media (pointer:coarse) {
+  #canvas .grip { width:22px; height:22px; margin:-11px }
+  button, .button, a.primary { min-height:38px }
+}
 @media (max-width:900px) {
-  #editor { grid-template:auto minmax(300px,60vh) auto auto / 1fr; height:auto }
+  #editor { grid-template:auto minmax(300px,60vh) auto auto / minmax(0,1fr); height:auto }
   #editor > header { flex-wrap:wrap }
-  #work { order:1 } #panel { order:2 } #tray { order:3; max-height:50vh }
+  #title { flex:1 1 140px }
+  #tools, #strip { overscroll-behavior-x:contain }
+  #tools { flex-wrap:nowrap; overflow-x:auto }
+  #tools > * { flex:none }
+  #work { order:1; min-height:60vh } #panel { order:2 } #tray { order:3; max-height:50vh }
+  #photos { grid-template-columns:repeat(auto-fill,minmax(90px,1fr)) }
+}
+@media (max-width:600px) {
+  #home { margin:0; padding:20px 16px; border-radius:0 }
+  #create, #backup { padding:16px }
+  dialog { max-width:calc(100vw - 16px) }
 }

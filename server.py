@@ -20,11 +20,11 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from lxml import etree
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, StringConstraints, ValidationError
 from starlette.background import BackgroundTask
 
 import artwork
@@ -43,6 +43,8 @@ MAX_TEMPLATE = 300 * 1024 * 1024
 noodle = httpx.AsyncClient(base_url=f'{URL}/api', headers={'x-api-key': KEY}, timeout=60)
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 jobs = {}
+# What the shared page needs, besides its own addresses. There is nothing private in these.
+PUBLIC = re.compile(r'/(?:style\.css|view\.js|draw\.js|adjust\.js|fonts/[\w-]+\.woff2)')
 
 Color = Annotated[str, Field(pattern=r'^#[0-9a-fA-F]{6}$')]
 Place = Annotated[float, Field(ge=-2000, le=2000, allow_inf_nan=False)]
@@ -153,6 +155,22 @@ class Layout(BaseModel):
     items: list[Item] = Field(min_length=1, max_length=100)
 
 
+PageKey = Annotated[str, Field(pattern=r'^(cover|\d{1,3})$')]
+
+
+class Comment(BaseModel):
+    page: PageKey
+    name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=60)] = ''
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+
+
+class StoredComment(Comment):
+    id: uuid.UUID
+    near: list[Annotated[str, Field(max_length=40)]] = Field([], max_length=300)
+    at: Annotated[float, Field(ge=0, le=1e11)]
+    done: bool = False
+
+
 class Art(BaseModel):
     """The facts artwork.keep stores beside an image, checked when a backup is restored."""
     id: uuid.UUID
@@ -176,7 +194,7 @@ class Design(BaseModel):
     adjust: Adjust | None = None  # for every photo in the book
     guides: Guides | None = None
     styles: list[TextStyle] | None = Field(None, max_length=50)
-    spreads: dict[Annotated[str, Field(pattern=r'^(cover|\d{1,3})$')], Spread]
+    spreads: dict[PageKey, Spread]
 
 
 @app.middleware('http')
@@ -184,7 +202,14 @@ async def guard(request: Request, call_next):
     if not PASSWORD and LISTEN not in ('', 'localhost', '::1') and not LISTEN.startswith('127.'):
         return Response('Other devices can reach this app, so it needs a password. '
                         'Set APP_PASSWORD in .env and start it again.', 503)
-    if PASSWORD:
+    # The path that the routes see; `request.url` also depends on headers of the visitor.
+    path = request.scope['path']
+    shared = path.startswith('/share/')
+    if shared and request.method not in ('GET', 'HEAD'):
+        size = request.headers.get('content-length', '')
+        if not size.isdecimal() or int(size) > 20000:
+            return Response(status_code=413)
+    if PASSWORD and not shared and not PUBLIC.fullmatch(path):
         try:
             given = base64.b64decode(request.headers.get('authorization', '')[6:]).split(b':', 1)[1]
         except (ValueError, IndexError):
@@ -199,7 +224,10 @@ async def guard(request: Request, call_next):
         "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
         "frame-ancestors 'none'")
     response.headers['X-Content-Type-Options'] = 'nosniff'
-    if request.url.path.startswith('/api') and 'cache-control' not in response.headers:
+    if shared:
+        response.headers['Referrer-Policy'] = 'no-referrer'  # the address is the key
+        response.headers['X-Robots-Tag'] = 'noindex'
+    if (shared or path.startswith('/api')) and 'cache-control' not in response.headers:
         response.headers['Cache-Control'] = 'no-store'
     return response
 
@@ -558,6 +586,9 @@ def adopt(folder):
         if set(old.spreads) != set(design.spreads):
             raise ValueError('A version does not match the book')
         safekeeping.write(path, {**old.model_dump(mode='json'), 'saved': int(path.stem)})
+    if (folder / 'comments.json').exists():
+        store_comments(folder, [StoredComment(**c).model_dump(mode='json')
+                                for c in safekeeping.read(folder / 'comments.json')])
     made = safekeeping.new_name(folder, DATA / 'projects')
     data = {**design.model_dump(mode='json'), 'id': made, 'rev': 2, 'saved': time.time(),
             'book': book}
@@ -654,6 +685,126 @@ def show_art(project: uuid.UUID, key: uuid.UUID,
         raise HTTPException(404, 'Image not found')
     return FileResponse(path, media_type='image/webp',
                         headers={'Cache-Control': 'private, max-age=31536000, immutable'})
+
+
+def secret_of(folder):
+    path = folder / 'share.json'
+    return safekeeping.read(path)['secret'] if path.exists() else None
+
+
+def comments_of(folder):
+    path = folder / 'comments.json'
+    return safekeeping.read(path) if path.exists() else []
+
+
+def store_comments(folder, comments):
+    safekeeping.write(folder / 'comments.json', comments)
+
+
+@app.get('/api/projects/{project}/share')
+def sharing(project: uuid.UUID):
+    folder = folder_of(project)
+    return {'secret': secret_of(folder), 'comments': comments_of(folder)}
+
+
+@app.post('/api/projects/{project}/share')
+async def share(project: uuid.UUID):
+    folder = folder_of(project)
+    if not secret_of(folder):
+        safekeeping.write(folder / 'share.json', {'secret': secrets.token_urlsafe(24)})
+    return {}
+
+
+@app.delete('/api/projects/{project}/share')
+async def unshare(project: uuid.UUID):
+    (folder_of(project) / 'share.json').unlink(missing_ok=True)
+    return {}
+
+
+# Comments change without an await in between, so that two changes cannot interleave.
+@app.post('/api/projects/{project}/comments/{comment}')
+async def mark_comment(project: uuid.UUID, comment: uuid.UUID, done: bool):
+    folder = folder_of(project)
+    store_comments(folder, [{**c, 'done': done} if c['id'] == str(comment) else c
+                            for c in comments_of(folder)])
+    return {}
+
+
+@app.delete('/api/projects/{project}/comments/{comment}')
+async def delete_comment(project: uuid.UUID, comment: uuid.UUID):
+    folder = folder_of(project)
+    store_comments(folder, [c for c in comments_of(folder) if c['id'] != str(comment)])
+    return {}
+
+
+def shared_folder(project: uuid.UUID, secret: str):
+    """The album behind a shared link. All data under /share must come through here."""
+    folder = DATA / 'projects' / str(project)
+    known = secret_of(folder)
+    if not known or not secrets.compare_digest(known.encode(), secret.encode()):
+        raise HTTPException(404, 'This album is no longer shared')
+    return folder
+
+
+Shared = Annotated[Path, Depends(shared_folder)]
+
+
+def pictures(data):
+    return {i['asset'] for spread in data['spreads'].values()
+            for i in [*spread['items'], *spread['background'].get('images', {}).values()]
+            if i.get('asset')}
+
+
+@app.get('/share/{project}/{secret}/')
+def shared_page():
+    """The same empty page for every link; `seen` decides whether there is something in it."""
+    return FileResponse(Path(__file__).parent / 'static' / 'view.html')
+
+
+@app.get('/share/{project}/{secret}/album')
+def seen(folder: Shared):
+    """Only what is needed to draw the pages: no file names, dates or unused photos."""
+    data = load(folder)
+    used = pictures(data)
+    for spread in data['spreads'].values():
+        spread['background'].setdefault('images', {})
+    return {**{k: data.get(k) for k in ('name', 'rev', 'book', 'adjust', 'spreads')},
+            'photos': [{k: p.get(k) for k in ('id', 'w', 'h')} for p in data['photos']
+                       if p['id'] in used],
+            'art': [{k: a[k] for k in ('id', 'w', 'h')}
+                    for a in artwork.listing(folder / 'art') if a['id'] in used],
+            'comments': comments_of(folder)}
+
+
+def check_used(folder, asset):
+    if str(asset) not in pictures(load(folder)):
+        raise HTTPException(404, 'Image not found')
+
+
+@app.get('/share/{project}/{secret}/photo/{asset}')
+async def shared_photo(folder: Shared, asset: uuid.UUID, v: str = ''):
+    check_used(folder, asset)
+    return await image(asset, 'preview', v)
+
+
+@app.get('/share/{project}/{secret}/art/{asset}')
+def shared_art(folder: Shared, project: uuid.UUID, asset: uuid.UUID):
+    check_used(folder, asset)
+    return show_art(project, asset, 'preview')
+
+
+@app.post('/share/{project}/{secret}/comments')
+async def comment(folder: Shared, new: Comment):
+    found, spreads = comments_of(folder), load(folder)['spreads']
+    if new.page not in spreads:
+        raise HTTPException(400, 'That page is not in this album')
+    if len(found) >= 500:
+        raise HTTPException(409, 'This album has 500 comments already')
+    near = [i['id'] for i in spreads[new.page]['items']]
+    found.append({**new.model_dump(), 'id': str(uuid.uuid4()), 'near': near,
+                  'at': time.time(), 'done': False})
+    store_comments(folder, found)
+    return found
 
 
 async def prepare(asset, changes, work, prints, pool):

@@ -22,7 +22,7 @@
   </form>
   <section id="backup">
     <h2>Backup</h2>
-    <p>One file with all albums, their artwork and earlier versions. Your photos are not in it; they stay in Noodle.</p>
+    <p>One file with all albums, their artwork, comments and earlier versions. Your photos are not in it; they stay in Noodle.</p>
     <a class="button" href="api/backup" download>Download a backup</a>
     <label class="button">Restore a backup <input id="restore" type="file" accept=".zip"></label>
   </section>
@@ -37,6 +37,7 @@
     <button id="undo" title="Ctrl+Z">Undo</button>
     <button id="redo" title="Ctrl+Shift+Z">Redo</button>
     <button id="autofill">Fill empty pages</button>
+    <button id="share">Share</button>
     <button id="export" class="primary">Export for Pixum</button>
   </header>
   <aside id="tray">
@@ -106,6 +107,19 @@
   <table id="compare" hidden></table>
   <label id="drop-label" class="check" hidden><input type="checkbox" id="drop"> <span></span></label>
   <div class="actions"><button id="change" class="primary" disabled>Make the copy</button> <button id="change-cancel">Cancel</button></div>
+</dialog>
+
+<dialog id="sharing">
+  <h2>Share this album</h2>
+  <div id="link-off"><p>Make a link to let others look through the album and leave comments. They cannot change it or see your other albums and photos.</p><button id="link-make" class="primary">Make a link</button></div>
+  <div id="link-on">
+    <p>Anyone with this link can see the album as it is now and as you change it, without a password.</p>
+    <div id="link-row"><input id="link" readonly aria-label="Link"> <button id="link-copy" class="primary">Copy</button> <button id="link-stop">Stop sharing</button></div>
+    <p id="link-local">You opened this app on localhost, so this link only works on this computer. Open the app at an address that others can reach to get a link for them.</p>
+  </div>
+  <h3>Comments</h3>
+  <div id="notes"></div>
+  <div class="actions"><button id="sharing-close">Close</button></div>
 </dialog>
 
 <dialog id="layouts">

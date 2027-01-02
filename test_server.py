@@ -315,6 +315,80 @@ def test_saved_layouts(client, project):
     assert client.get('/api/layouts').json() == saved
 
 
+@pytest.fixture
+def link(client, project):
+    """A shared album with one photo and one image in it, and one unused photo."""
+    url = f'/api/projects/{project["id"]}'
+    art = [client.post(f'{url}/art', content=picture('PNG')).json()['id'] for _ in range(2)]
+    project['photos'] = [{'id': i, 'name': 'secret.jpg', 'taken': '2026'} for i in (JPEG, HEIC)]
+    project['spreads']['2']['items'] = [item('photo', asset=JPEG), item('photo', asset=art[0])]
+    client.put(url, json=project).raise_for_status()
+    client.post(f'{url}/share').raise_for_status()
+    secret = client.get(f'{url}/share').json()['secret']
+    return f'/share/{project["id"]}/{secret}', url, art
+
+
+def test_a_link_shows_one_album_only(client, project, link, monkeypatch):
+    link, url, art = link
+    monkeypatch.setattr(server, 'PASSWORD', 'x')
+    page = client.get(f'{link}/')
+    assert page.status_code == 200 and page.headers['referrer-policy'] == 'no-referrer'
+    seen = client.get(f'{link}/album')
+    assert seen.json()['photos'] == [{'id': JPEG, 'w': None, 'h': None}]
+    assert [a['id'] for a in seen.json()['art']] == art[:1] and 'secret.jpg' not in seen.text
+    assert client.get(f'{link}/photo/{JPEG}').status_code == 200
+    assert client.get(f'{link}/art/{art[0]}').status_code == 200
+    for path in (f'{link}/photo/{HEIC}', f'{link}/photo/{art[1]}', f'{link}/art/{art[1]}',
+                 f'{link[:-1]}/album', f'/share/{uuid.uuid4()}/x/album'):
+        assert client.get(path).status_code == 404, path
+    for path in ('/', '/index.html', '/api/projects', url, f'{url}/share', f'/api/image/{JPEG}',
+                 '/api/backup', '/share', '/view.html', '/fonts/../index.html',
+                 '/fonts/%2e%2e/index.html'):
+        assert client.get(path).status_code == 401, path
+    assert client.get('/api/projects', headers={'host': 'x/share/?'}).status_code == 401
+    for path in ('/share/..%2fapi/projects', '/share/%2e%2e/api/projects', '/share//api/projects'):
+        assert client.get(path).status_code in (401, 404), path
+    for path in ('/style.css', '/view.js', '/draw.js', '/adjust.js'):
+        assert client.get(path).status_code == 200, path
+
+    mine = {'auth': ('me', 'x')}
+    client.delete(f'{url}/share', **mine).raise_for_status()
+    assert client.get(f'{link}/album').status_code == 404
+    assert 'Loading' in client.get(f'{link}/').text  # this page then tells that it is over
+    client.post(f'{url}/share', **mine).raise_for_status()
+    assert client.get(f'{link}/album').status_code == 404  # a new link, not the old one
+
+
+def test_deleting_an_album_stops_its_link(client, project, link):
+    link, url, _ = link
+    client.delete(url).raise_for_status()
+    assert client.get(f'{link}/album').status_code == 404
+    client.post(f'/api/trash/{project["id"]}/restore').raise_for_status()
+    assert client.get(f'{link}/album').status_code == 404
+
+
+def test_comments(client, project, link):
+    link, url, _ = link
+    found = client.post(f'{link}/comments', json={'page': '2', 'name': ' Ann ', 'text': ' Nice '})
+    note = found.json()[0]
+    assert (note['name'], note['text'], note['done']) == ('Ann', 'Nice', False)
+    assert note['near'] == [i['id'] for i in project['spreads']['2']['items']]
+    for bad, status in (({'page': '2', 'text': '  '}, 422), ({'page': '999', 'text': 'x'}, 400),
+                        ({'page': '2', 'text': 'x' * 2001}, 422), ({'text': 'x' * 30000}, 413)):
+        assert client.post(f'{link}/comments', json=bad).status_code == status
+    assert client.post(f'{link}/comments', content=iter([b'{}'])).status_code == 413
+    client.post(f'{url}/comments/{note["id"]}?done=true').raise_for_status()
+    assert client.get(f'{link}/album').json()['comments'][0]['done'] is True
+
+    backup = client.get('/api/backup').content
+    assert b'share.json' not in backup
+    shutil.rmtree(server.DATA)
+    client.post('/api/backup', content=backup).raise_for_status()
+    assert client.get(f'{url}/share').json() == {'secret': None, 'comments': [{**note, 'done': True}]}
+    client.delete(f'{url}/comments/{note["id"]}').raise_for_status()
+    assert client.get(f'{url}/share').json()['comments'] == []
+
+
 def test_trash(client, project):
     url, trash = f'/api/projects/{project["id"]}', f'/api/trash/{project["id"]}'
     export(client, url)

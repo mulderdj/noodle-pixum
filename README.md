@@ -100,3 +100,7 @@ node --test tests/*.test.mjs
 ```
 
 The tests need the Cairo, Pango and Fontconfig libraries on your system; the `Dockerfile` shows the Debian packages.
+
+## Licence
+
+[MIT](LICENSE). The fonts in `static/fonts` have licences of their own, which are in the same folders.

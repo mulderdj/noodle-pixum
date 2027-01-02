@@ -3,7 +3,7 @@ import copy
 from math import cos, hypot, radians, sin
 
 
-def _fit_item(item, sx, sy, page_width, page_height, is_art):
+def _fit_item(item, sx, sy, page_width, page_height, is_art, exact=False):
     """Scale one item in place; `page_width` and `page_height` are the old ones."""
     both = min(sx, sy)
     across, down = item['x'] + item['w'] / 2, item['y'] + item['h'] / 2
@@ -19,16 +19,18 @@ def _fit_item(item, sx, sy, page_width, page_height, is_art):
     for name in ('x', 'y', 'w', 'h'):
         item[name] = round(item[name], 2)
     if item['type'] == 'text':
-        item['size'] = min(400, max(4, round(item['size'] * both)))
+        item['size'] = item['size'] * both if exact else \
+            min(400, max(4, round(item['size'] * both)))
     else:
         item['borderWidth'] = round(min(50, item['borderWidth'] * both), 2)
         item['radius'] = round(min(500, item['radius'] * both), 2)
 
 
-def fit(spreads, old, new, artwork=()):
+def fit(spreads, old, new, artwork=(), exact=False):
     """Return (spreads for the new book, pages with content that it has no room for).
 
-    `old` and `new` are the books' sizes as stored with an album.
+    `old` and `new` are the books' sizes as stored with an album. `exact` allows text sizes that
+    the editor does not have, such as 11.4, so that lines break as they did.
     """
     result, lost = {}, []
     for key in ['cover', *map(str, range(0, new['pages'] + 1, 2))]:
@@ -59,7 +61,8 @@ def fit(spreads, old, new, artwork=()):
             continue
         width = old['coverWidth'] / 2 if key == 'cover' else old['width']
         for item in spread['items']:
-            _fit_item(item, sx, sy, width, old[name[1]], item.get('asset') in artwork)
+            _fit_item(item, sx, sy, width, old[name[1]], item.get('asset') in artwork,
+                      exact)
     return result, lost
 
 

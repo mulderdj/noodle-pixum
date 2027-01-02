@@ -1,5 +1,7 @@
 # Exact versions, so that every build is the same. Needed by the app:
 CairoSVG==2.9.1
+cairocffi==1.7.1
+cffi==2.1.1
 fastapi==0.170.9
 httpx==0.29.0
 lxml==6.2.1
@@ -12,9 +14,7 @@ uvicorn==0.58.0
 annotated-doc==0.0.7
 annotated-types==0.9.0
 anyio==4.17.0
-cairocffi==1.7.1
 certifi==2026.11.20
-cffi==2.1.1
 click==8.5.1
 cssselect2==0.10.1
 defusedxml==0.7.1

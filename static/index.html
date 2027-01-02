@@ -38,7 +38,7 @@
     <button id="redo" title="Ctrl+Shift+Z">Redo</button>
     <button id="autofill">Fill empty pages</button>
     <button id="share">Share</button>
-    <button id="export" class="primary">Export for Pixum</button>
+    <button id="export" class="primary">Export</button>
   </header>
   <aside id="tray">
     <div class="tabs">
@@ -156,12 +156,13 @@
 </dialog>
 
 <dialog id="exporting">
-  <h2>Export for Pixum</h2>
+  <h2>Export</h2>
+  <fieldset id="sizes" aria-label="Shop and sizes"></fieldset>
   <p id="exporting-product"></p>
   <p id="progress"></p>
   <ul id="warnings"></ul>
-  <button id="go" class="primary" hidden>Export anyway</button>
-  <a id="download" class="primary" hidden>Download .mcfx</a>
+  <button id="go" class="primary">Export</button>
+  <span id="downloads"></span>
   <button id="close">Close</button>
 </dialog>
 <div id="toast" role="alert" hidden></div>

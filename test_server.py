@@ -174,6 +174,34 @@ def export(client, url):
     return job
 
 
+def test_export_for_another_shop(client, project, monkeypatch):
+    url, shops = f'/api/projects/{project["id"]}', client.get('/api/settings').json()['shops']
+    project['spreads']['2']['items'] = [
+        item('photo', asset=JPEG, w=200, h=200), item('text', text='Rome', font='Georgia')]
+    project['print'] = {'shop': 'saal', 'width': 900, 'height': 900, 'coverWidth': 1000,
+                        'coverHeight': 200, **{k: shops['saal'][k] for k in (
+                            'format', 'layout', 'cover', 'inner', 'bleed', 'coverBleed')}}
+    client.put(url, json=project).raise_for_status()
+    assert client.get(url).json()['print'] == project['print']
+    job = export(client, url)
+    assert job['state'] == 'ready' and job['files'] == ['.pdf', '-cover.pdf'], job
+    assert any('dpi' in w['text'] and not w['known'] for w in job['warnings'])
+    assert client.get(f'{url}/export.pdf').content[:5] == b'%PDF-'
+    reply = client.get(f'{url}/export-cover.pdf')
+    assert reply.content[:5] == b'%PDF-' and '-cover.pdf' in reply.headers['content-disposition']
+    assert client.get(f'{url}/export.mcfx').status_code == 404
+    server.jobs.clear()
+    assert client.get(f'{url}/export').json()['files'] == job['files']
+
+    project['print'] = None
+    client.put(url, json={**project, 'rev': 2}).raise_for_status()
+    monkeypatch.setitem(server.jobs, uuid.UUID(project['id']), {'state': 'running', 'shop': 'saal'})
+    assert client.post(f'{url}/export').status_code == 409
+    server.jobs.clear()
+    assert export(client, url)['files'] == ['.mcfx']
+    assert client.get(f'{url}/export.pdf').status_code == 404
+
+
 def pictures(project, page):
     with sqlite3.connect(server.DATA / 'projects' / project['id'] / 'export.mcfx') as db:
         data = db.execute("SELECT Data FROM Files WHERE Filename='data.mcf'").fetchone()[0]

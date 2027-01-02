@@ -871,3 +871,29 @@ def test_log_hides_shared_links(caplog):
     finally:
         log.propagate = was
     assert 's3cret' not in caplog.text and '/share/abc/[hidden]/album?v=2' in caplog.text
+
+
+def test_how_long_browsers_keep_pictures(client, project, monkeypatch):
+    asked = []
+
+    def answer(request):
+        if request.url.path.endswith('/thumbnail'):
+            asked.append(request.url.params['size'])
+        return noodle(request)
+    answers(monkeypatch, answer)
+    url = f'/api/projects/{project["id"]}'
+    project['spreads']['2']['items'] = [item('photo', asset=JPEG)]
+    client.put(url, json=project).raise_for_status()
+
+    def kept(path, **params):
+        reply = client.get(path, params=params)
+        assert reply.status_code == 200
+        return reply.headers['cache-control']
+    assert kept(f'/api/image/{JPEG}', v='1') == 'private, max-age=31536000, immutable'
+    assert kept(f'/api/image/{JPEG}') == 'private, no-cache'
+    client.post(f'{url}/share').raise_for_status()
+    secret = client.get(f'{url}/share').json()['secret']
+    photo = f'/share/{project["id"]}/{secret}/photo/{JPEG}'
+    assert kept(photo, v='1', size='thumbnail') == kept(photo, v='1') == 'private, max-age=86400'
+    assert asked == ['thumbnail', 'thumbnail', 'thumbnail', 'preview']
+    assert client.get(photo, params={'size': 'original'}).status_code == 422

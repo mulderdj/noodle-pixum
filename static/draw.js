@@ -61,7 +61,14 @@ export function artist({ album, page = () => '0', source, resized }) {
   }
   /* A background image together with the box it fills. */
   const backdrop = (k, side) => ({ ...bled({ ...area(k, side), r: 0 }, k), ...album().spreads[k].background.images[side] });
-  const when = (size) => (size === 'thumbnail' ? 'lazy' : 'eager');
+  /* A picture of a photo. The large one shows the small one, which is often there already, until it has loaded. */
+  const ready = new Set();
+  function photo(asset, size, alt, style) {
+    const src = source(asset, size), wait = size === 'preview' && !ready.has(src);
+    return el('img', { loading: size === 'thumbnail' ? 'lazy' : 'eager', src, alt, draggable: false,
+      style: { ...style, ...(wait && { background: `url("${source(asset, 'thumbnail')}") 0 0 / 100% 100%` }) },
+      onload() { if (wait) { ready.add(src); this.style.background = ''; } check(asset, this); } });
+  }
   function drawItem(item, s, size, k = page()) {
     const i = bled(item, k);
     const node = el('div', { className: 'item', style: {
@@ -85,9 +92,8 @@ export function artist({ album, page = () => '0', source, resized }) {
     else if (!i.asset) { node.classList.add('empty'); if (size === 'preview') clip.textContent = 'Drop a photo here'; }
     else {
       const full = cover(i);
-      clip.append(el('img', { loading: when(size), src: source(i.asset, size), alt: info(i.asset)?.name || '', draggable: false, style: {
-        width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px`, filter: tuned(i, Math.max(full.w, full.h) * s) },
-      onload() { check(i.asset, this); } }));
+      clip.append(photo(i.asset, size, info(i.asset)?.name || '', {
+        width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px`, filter: tuned(i, Math.max(full.w, full.h) * s) }));
     }
     node.append(clip);
     return node;
@@ -104,8 +110,8 @@ export function artist({ album, page = () => '0', source, resized }) {
       if (!background.images[side]) continue;
       const i = backdrop(k, side), full = cover(i);
       sheet.append(el('div', { className: 'ground', style: { left: `${i.x * s}px`, top: `${i.y * s}px`, width: `${i.w * s}px`, height: `${i.h * s}px`, opacity: i.opacity, overflow: 'hidden' } },
-        el('img', { loading: when(size), src: source(i.asset, size), alt: '', draggable: false, onload() { check(i.asset, this); }, style: {
-          width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px`, filter: tuned(i, Math.max(full.w, full.h) * s) } })));
+        photo(i.asset, size, '', {
+          width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px`, filter: tuned(i, Math.max(full.w, full.h) * s) })));
     }
     sheet.append(...list.map((i) => drawItem(i, s, size, k)));
     for (const side of ['left', 'right']) {

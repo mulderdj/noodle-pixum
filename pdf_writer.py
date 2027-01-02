@@ -20,6 +20,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 import adjust
 import geometry
+import pdf_boxes
 import resize
 from shops import SHOPS
 
@@ -273,6 +274,12 @@ class View(NamedTuple):
     fold: float = 0
     inner: float = 0  # bleed at the fold
 
+    def cuts(self):
+        """How much the printer cuts off: left, top, right and bottom."""
+        bleed = -self.y
+        return (self.inner if self.left is False else bleed, bleed,
+                self.inner if self.left else bleed, bleed)
+
 
 class Sheets:
     """The pages of one album, filled by exporter.build and then drawn by `save`."""
@@ -475,6 +482,8 @@ class Sheets:
             self._draw(context, view)
             surface.show_page()
         surface.finish()
+        pdf_boxes.add_boxes(path, [[v * MM for v in view.cuts()] for view in views],
+                            adjust.SRGB_BYTES)
 
     def _jpg(self, view):
         width, height = view.width, view.height

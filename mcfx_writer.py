@@ -42,6 +42,9 @@ def _pad(xml):
     return data.ljust(size, b'\xfb')
 
 
+PICTURES = '.jpg', '.jpeg', '.png', '.heic', '.tif', '.tiff', '.webp', '.bmp', '.gif'
+
+
 def _check(db):
     """Only the one table that Fotowelt makes: triggers and views would run code of a stranger."""
     db.execute('PRAGMA trusted_schema = OFF')
@@ -58,14 +61,13 @@ class Album:
         with closing(sqlite3.connect(uri, uri=True)) as db:
             _check(db)
             row = db.execute("SELECT Data FROM Files WHERE Filename='data.mcf'").fetchone()
+            names = [r[0] for r in db.execute('SELECT Filename FROM Files')]
         if row is None or END_TAG not in row[0]:
             raise ValueError(f'{template} has no usable data.mcf layout')
         xml = row[0][:row[0].index(END_TAG) + len(END_TAG)]
         parser = etree.XMLParser(strip_cdata=False, resolve_entities=False, huge_tree=True)
         self.root = etree.fromstring(xml, parser)
-        self.clear = clear
         self.photos = {}  # source path -> name inside the .mcfx
-        self._names = set()
         if clear:
             for page in self.root.iter('page'):
                 for area in page.findall('area'):
@@ -74,9 +76,11 @@ class Album:
             relations = self.root.find('fotoRelationships')
             if relations is not None:
                 relations[:] = []
-        else:
-            with closing(sqlite3.connect(uri, uri=True)) as db:
-                self._names = {r[0].casefold() for r in db.execute('SELECT Filename FROM Files')}
+        used = {(i.get('filename') or '').rpartition('/')[2] for i in self.root.iter('image')}
+        # Anything else in the file stays, because Fotowelt may need it.
+        self._unused = ['data.mcf~'] + [n for n in names if clear and n not in used
+                                        and n.lower().endswith(PICTURES)]
+        self._names = {n.casefold() for n in names if n not in self._unused}
 
     @property
     def product(self):
@@ -186,6 +190,7 @@ class Album:
             if image.getexif().get(274, 1) >= 5:  # EXIF: stored sideways
                 px, py = py, px
         area, w, h = self._area(page, 'imagearea', (x, y, width, height), rotation, 100, z)
+        decoration['radius'] = min(decoration.get('radius', 0), width / 2, height / 2)
         self._decorate(area, **decoration)
         scale = max(w / px, h / py) * max(1, zoom)
         name = self._store(path)
@@ -212,7 +217,7 @@ class Album:
         body = ''.join(
             f'<p align="{align}" style="{zero} -qt-block-indent:0; text-indent:0px; '
             f'line-height:100%;"><span style=" color:{color};">'
-            f'{html.escape(line) or "<br />"}</span></p>' for line in text.split('\n'))
+            f'{html.escape(line) or "<br />"}</span></p>' for line in text.removesuffix('\n').split('\n'))
         markup = (
             '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.0//EN" '
             '"http://www.w3.org/TR/REC-html40/strict.dtd"><html><head>'
@@ -254,9 +259,9 @@ class Album:
         relations = self.root.find('fotoRelationships')
         if relations is not None:
             known = {node.get('id') for node in relations.iterfind('foto/foto')}
-            for path, name in self.photos.items():
+            for name in self.photos.values():
                 if f'safecontainer:/{name}' not in known:
-                    source = etree.SubElement(relations, 'foto', id=path.as_uri())
+                    source = etree.SubElement(relations, 'foto', id=f'file:///{name}')
                     etree.SubElement(source, 'foto', id=f'safecontainer:/{name}',
                                      nature='RELATIONSHIP_ONE_TO_ONE_COPY')
         xml = etree.tostring(self.root, encoding='UTF-8', xml_declaration=True)
@@ -273,10 +278,8 @@ class Album:
                 db.execute('PRAGMA journal_mode=OFF')
                 db.execute('PRAGMA synchronous=OFF')
                 with db:
-                    db.execute("DELETE FROM Files WHERE Filename='data.mcf~'")
-                    if self.clear:
-                        db.execute("DELETE FROM Files WHERE Filename NOT IN "
-                                   "('data.mcf', 'folderid.xml')")
+                    db.executemany('DELETE FROM Files WHERE Filename=?',
+                                   [(name,) for name in self._unused])
                     db.execute("UPDATE Files SET Data=? WHERE Filename='data.mcf'", (_pad(xml),))
                     key = db.execute("SELECT Data FROM Files WHERE Filename='folderid.xml'").fetchone()
                     if key and old_id:
@@ -287,7 +290,7 @@ class Album:
                 db.execute('VACUUM')  # before the photos go in, so that they are written once
                 with db:
                     for path, name in self.photos.items():
-                        db.execute('INSERT INTO Files VALUES (?, ?, ?)',
+                        db.execute('INSERT INTO Files (Filename, Data, LastModified) VALUES (?, ?, ?)',
                                    (name, path.read_bytes(), int(path.stat().st_mtime * 1000)))
             os.replace(partial, output)
         finally:

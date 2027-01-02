@@ -1,6 +1,8 @@
 """The pages drawn for other shops. No .mcfx template is needed."""
 import io
 import re
+import shutil
+import subprocess
 import zipfile
 
 import pytest
@@ -45,7 +47,7 @@ def photo(path, size=(600, 400), color='navy', **options):
 
 def sizes(path):
     """The pages of a PDF, in mm."""
-    boxes = re.findall(rb'/MediaBox \[ 0 0 ([\d.]+) ([\d.]+) \]', path.read_bytes())
+    boxes = re.findall(rb'/MediaBox \[ 0 0 ([\d.]+) ([\d.]+) \]\s+/BleedBox', path.read_bytes())
     return [tuple(round(float(v) / pdf_writer.MM, 1) for v in box) for box in boxes]
 
 
@@ -248,3 +250,44 @@ def test_says_when_a_page_is_too_large(tmp_path, monkeypatch):
     monkeypatch.setitem(SHOPS['photoweb'], 'limit', .0001)
     sheets, _ = make(album('photoweb'), tmp_path)
     assert len(sheets.notes) == 1 and '001' in sheets.notes[0] and 'accepts' in sheets.notes[0]
+
+
+@pytest.mark.parametrize('shop', ['flexilivre', 'saal', 'whitewall', 'blurb', 'own'])
+def test_print_boxes(tmp_path, shop):
+    data = album(shop, **({'inner': True, 'cover': 'ends'} if shop == 'own' else {}))
+    data['spreads']['2']['items'] = [item('text', text='Rome')]
+    make(data, tmp_path)
+    for path in tmp_path.glob('export*.pdf'):
+        made, bleed = path.read_bytes(), data['print'][
+            'coverBleed' if 'cover' in path.name else 'bleed']
+        # Every table tells where its objects are, and points to the table before it.
+        at, tables = int(re.search(rb'startxref\n(\d+)\n%%EOF\n$', made)[1]), 0
+        while at is not None:
+            table, end = made[at:], made.index(b'%%EOF', at)
+            assert table.startswith(b'xref\n')
+            for first, count, rows in re.findall(
+                    rb'(?:xref\n)?(\d+) (\d+)\n((?:\d{10} \d{5} [nf] \n)+)', made[at:end]):
+                assert len(rows) == 20 * int(count)
+                for n, row in enumerate(rows.splitlines()):
+                    if b' n' in row:
+                        assert made[int(row[:10]):].startswith(b'%d 0 obj' % (int(first) + n))
+            before = re.search(rb'/Prev (\d+)', made[at:end])
+            at, tables = before and int(before[1]), tables + 1
+        assert tables == 2 and b'/OutputIntents' in made
+        found = [[[float(v) / pdf_writer.MM for v in box.split()] for box in boxes]
+                 for boxes in re.findall(rb'/MediaBox \[(.*?)\]\s+/BleedBox \[(.*?)\]\s+'
+                                         rb'/TrimBox \[(.*?)\]', made)]
+        assert len(found) == len(sizes(path)) > 0
+        for n, (media, whole, trim) in enumerate(found):
+            assert media == pytest.approx(whole, abs=.01)
+            inner = 0 if shop in ('whitewall', 'blurb') and 'cover' not in path.name else bleed
+            right_page = n % 2 == 0
+            double = shop == 'saal' or 'cover' in path.name
+            left, right = (bleed, bleed) if double else (inner, bleed) if right_page else (bleed, inner)
+            if shop == 'own':  # the front of the cover comes first and the back last
+                left = right = bleed
+            assert trim == pytest.approx([left, bleed, media[2] - right, media[3] - bleed], abs=.01)
+    if shutil.which('pdfinfo'):
+        told = subprocess.run(['pdfinfo', '-box', str(tmp_path / 'export.pdf')], text=True,
+                              capture_output=True, check=True)
+        assert 'TrimBox' in told.stdout and not told.stderr

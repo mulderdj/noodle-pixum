@@ -68,7 +68,7 @@ export function artist({ album, page = () => '0', source, resized }) {
     node.dataset.id = i.id;
     if (i.type === 'text') {
       node.append(el('div', { className: 'text', textContent: i.text, style: {
-        fontFamily: `"${album().print ? PRINTED[i.font] || 'Liberation Sans' : i.font}", sans-serif`, fontSize: `${i.size * 25.4 / 72 * s}px`, color: i.color, textAlign: i.align,
+        fontFamily: `${album().print ? '' : `"${i.font}", `}"${PRINTED[i.font] || 'Liberation Sans'}", sans-serif`, fontSize: `${i.size * 25.4 / 72 * s}px`, color: i.color, textAlign: i.align,
         fontWeight: i.bold ? 700 : 400, fontStyle: i.italic ? 'italic' : 'normal',
         justifyContent: { top: 'flex-start', middle: 'center', bottom: 'flex-end' }[i.valign] } }));
       return node;

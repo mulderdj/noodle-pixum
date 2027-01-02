@@ -1,7 +1,8 @@
 # Noodle Pixum — Phased, Test-Gated Remediation Plan (`AUDIT.md`)
 
 **Target Baseline:** `main` at `40fe31f` (PR #11 / `d8a1f18`), addressing all 26 findings (`F-01`–`F-26`) in [`AUDIT.md`](AUDIT.md).  
-**Architectural Guardrails:** Single-process FastAPI + Uvicorn (`--workers 1`), vanilla ES-module JS/CSS/HTML (no bundler/framework), minimal Docker image, zero unnecessary third-party dependencies.
+**Architectural Guardrails:** Single-process FastAPI + Uvicorn (`--workers 1`), vanilla ES-module JS/CSS/HTML (no bundler/framework), minimal Docker image, zero unnecessary third-party dependencies.  
+**Status:** Batches 0–6 are done and merged in PR #13; its description lists where the work differs from this plan. Batch 7 waits for Checkpoints 2–4.
 
 ---
 
@@ -67,7 +68,7 @@
 
 ## 3. Batch-by-Batch Execution Plan
 
-### Batch 0 — Unlock Test Suite & Pure-JS Harness
+### Batch 0 — Unlock Test Suite & Pure-JS Harness — ✅ Done
 - **Goal & Findings Addressed:** Eliminate skipped tests in `test_mcfx_writer.py` and `test_server.py` using a deterministic synthetic `.mcfx` fixture, and establish a zero-dependency `node --test` harness for pure JS modules. *(Unblocks verification for all subsequent batches.)*
 - **Dependencies:** None.
 - **Exact File & Symbol Changes:**
@@ -89,7 +90,7 @@
 
 ---
 
-### Batch 1 — P0 Blockers: Pango Thread-Safety, Persistence Safety, Backup Caps, Docker Fonts & Security
+### Batch 1 — P0 Blockers: Pango Thread-Safety, Persistence Safety, Backup Caps, Docker Fonts & Security — ✅ Done
 - **Goal & Findings Addressed:** Eliminate C crashes in JPG export (`F-01`), crash-corrupted/racy saves (`F-03`), backup disk-exhaustion DoS (`F-04`), broken Docker SVG `<text>` (`F-05`), DNS-rebinding SSRF + proxy auth bypass + missing rate limits (`F-14`), and vulnerable Pillow / malicious SQLite `.mcfx` (`F-15`).
 - **Dependencies:** Batch 0.
 - **Exact File & Symbol Changes:**
@@ -136,7 +137,7 @@
 
 ---
 
-### Batch 2 — Unified Geometry Contract (Bleed, Cover Spine, Faces, Preflight & Product Reflow)
+### Batch 2 — Unified Geometry Contract (Bleed, Cover Spine, Faces, Preflight & Product Reflow) — ✅ Done
 - **Goal & Findings Addressed:** Implement one canonical coordinate/zone model shared across Python and JS to fix `inner=True` white bleed stripes (`F-02`), cover spine cropping/offset (`F-06`), face bleed/rotation/spine blind spots (`F-09`), inaccurate preflight DPI/gutter/Pango glyph checks (`F-10`), and cover spine shifting on product change (`F-13`).
 - **Dependencies:** Batch 1.
 - **Exact File & Symbol Changes:**
@@ -175,7 +176,7 @@
 
 ---
 
-### Batch 3 — Color Pipeline, EXIF Normalization, Noodle Resilience & Export Memory
+### Batch 3 — Color Pipeline, EXIF Normalization, Noodle Resilience & Export Memory — ✅ Done
 - **Goal & Findings Addressed:** Fix ICC profile corruption (`F-11`), EXIF portrait metadata & thumbnail-size overwrite (`F-08` deterministic part), 8-bit saturation clipping & `/light` gaps (`F-18`), Noodle retries & all-deleted `lost` blind spot (`F-16` deterministic part), export RAM spikes & unwarned JPG overflow (`F-19`), and large-viewBox SVG rejection (`F-21`).
 - **Dependencies:** Batch 1 (can run in parallel with Batch 2, or sequentially after Batch 2).
 - **Exact File & Symbol Changes:**
@@ -233,7 +234,7 @@
 
 ---
 
-### Batch 4 — Export Format Compliance (PDF Boxes & Defensive `.mcfx` Hardening)
+### Batch 4 — Export Format Compliance (PDF Boxes & Defensive `.mcfx` Hardening) — ✅ Done
 - **Goal & Findings Addressed:** Add `/TrimBox`, `/BleedBox`, and sRGB `/OutputIntents` to all PDF exports (`F-12` deterministic part), and ship provably safe `.mcfx` fixes (`F-07` & `F-20` deterministic parts).
 - **Dependencies:** Batch 2 (requires unified bleed/trim boxes from `Sheets._views`).
 - **Exact File & Symbol Changes:**
@@ -268,7 +269,7 @@
 
 ---
 
-### Batch 5 — Frontend Cross-Browser, Touch, Large-Book Perf & UX Polish
+### Batch 5 — Frontend Cross-Browser, Touch, Large-Book Perf & UX Polish — ✅ Done
 - **Goal & Findings Addressed:** Fix cross-browser & touch traps (`F-17` deterministic part), large-book DOM/network/autosave bottlenecks (`F-22`), minor typography/preflight polish (`F-25`), and artwork deletion / `#conflict` / clipboard / `.mcfx` path hygiene (`F-26` non-logging parts).
 - **Dependencies:** Batch 2 (uses `static/geometry.js` and updated `#canvas`/`problems()`).
 - **Exact File & Symbol Changes:**
@@ -322,7 +323,7 @@
 
 ---
 
-### Batch 6 — Lifecycle Integrity, Backup Validation & Docker/Ops Hardening
+### Batch 6 — Lifecycle Integrity, Backup Validation & Docker/Ops Hardening — ✅ Done
 - **Goal & Findings Addressed:** Harden backup schema & binary artwork validation, `go_back` completeness, and redirect safety (`F-23`), add container healthcheck, crash temp cleanup, graceful lifespan, and `--workers 1` enforcement (`F-24`), and redact share secrets from Uvicorn access logs (`F-26` logging part).
 - **Dependencies:** Batch 1 (`safekeeping.write` and locks).
 - **Exact File & Symbol Changes:**

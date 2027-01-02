@@ -15,6 +15,7 @@ services:
     ports:
       - ${LISTEN:-127.0.0.1}:8095:8095
     volumes:
+      # For a folder of your own, such as ./data:/data, first: sudo chown 1000 data
       - album-data:/data
 volumes:
   album-data:

@@ -208,13 +208,14 @@ const versions = new Map();
 let lost = new Set(); // photos that are no longer in Noodle
 const details = new Map(); // faces, place and description of each photo, as Noodle has them now
 let checking = null, checked = 0;
-const checkPhotos = () => (checking ||= readPhotos().finally(() => { checking = null; }));
-async function readPhotos() {
+const checkPhotos = (only) => (checking ||= readPhotos(only).finally(() => { checking = null; }));
+async function readPhotos(only) {
   const mine = project;
-  checked = Date.now();
-  if (!mine.photos.length) return;
+  const list = mine.photos.filter((p) => !only || only.includes(p.id));
+  if (!only) checked = Date.now();
+  if (!list.length) return;
   try {
-    const { facts, missing } = await api('photos/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mine.photos.map((p) => p.id)) });
+    const { facts, missing } = await api('photos/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(list.map((p) => p.id)) });
     let changed = false, resized = false;
     if (mine !== project) return;
     lost = new Set([...missing, ...[...lost].filter((id) => !facts[id])]);
@@ -234,7 +235,7 @@ async function readPhotos() {
 }
 /* Wait until the details of all photos are known, or cannot be had. */
 async function knowPhotos() {
-  for (let n = 0; n < 2 && project.photos.some((p) => !details.has(p.id) && !lost.has(p.id)); n++) { toast('Looking up the photos…'); await checkPhotos(); }
+  for (let n = 0; n < 3 && project.photos.some((p) => !details.has(p.id) && !lost.has(p.id)); n++) { toast('Looking up the photos…'); await checkPhotos(); }
 }
 
 /* ---------- Faces ---------- */
@@ -308,7 +309,12 @@ function captionPanel(photos) {
   } }, el('option', { value: '', textContent: 'Choose…' }), ...kinds.map((n) => el('option', { value: n, textContent: photos.length === 1 ? `${n}: ${words[0][n].slice(0, 40)}` : n })));
   return [el('label', {}, 'Add caption', select)];
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden && project && !$('editor').hidden) { if (Date.now() - checked > 5 * 60e3) checkPhotos(); loadNotes(); } });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !project || $('editor').hidden) return;
+  // Maybe a photo on these pages was just edited in Noodle. Asking for the whole book takes longer.
+  checkPhotos(Date.now() - checked > 5 * 60e3 ? undefined : [...items(), ...Object.values(spread().background.images)].map((i) => i.asset));
+  loadNotes();
+});
 const dpi = (i) => { const p = info(i.asset); return p?.w ? 25.4 * Math.min(p.w / i.w, p.h / i.h) / i.zoom : null; };
 function setBackdrop(i, side) {
   const { images } = spread().background;

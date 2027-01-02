@@ -185,7 +185,10 @@ async def download(url, limit=MAX_BYTES, headers=None, to=None):
             try:
                 async with web.stream('GET', url, headers=own) as reply:
                     if reply.is_redirect:
-                        url = urljoin(url, reply.headers['location'])
+                        place = reply.headers.get('location')
+                        if not place:
+                            raise HTTPException(502, 'The image site sent an incomplete answer')
+                        url = urljoin(url, place)
                         continue
                     if reply.status_code == 429:
                         raise HTTPException(503, 'Too many requests to that site. Try again later')

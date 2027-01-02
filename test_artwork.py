@@ -164,3 +164,11 @@ def test_downloads_into_a_file(web, tmp_path):
     with pytest.raises(HTTPException) as error:
         asyncio.run(artwork.download('https://files.test/1', 50, to=tmp_path / 'x'))
     assert error.value.status_code == 413
+
+
+def test_redirect_to_nowhere(monkeypatch):
+    monkeypatch.setattr(artwork, 'web', httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(302))))
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(artwork.download('https://files.test/1'))
+    assert error.value.status_code == 502

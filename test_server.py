@@ -1,6 +1,7 @@
 import errno
 import io
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -789,3 +790,84 @@ def test_deletes_artwork_that_is_not_used(client, project):
     assert client.delete(f'{url}/art/{art}').status_code == 200
     assert client.get(url).json()['art'] == [] and not list(server.DATA.glob(f'projects/*/art/{art}*'))
     assert client.delete(f'{url}/art/{art}').status_code == 404
+
+
+def remade(backup, change):
+    """The backup with each file passed through `change(name, data)`."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(backup)) as old, zipfile.ZipFile(out, 'w') as new:
+        for name in old.namelist():
+            new.writestr(name, change(name, old.read(name)))
+    return out.getvalue()
+
+
+def test_backup_from_another_version_or_with_damaged_artwork(client, project):
+    url = f'/api/projects/{project["id"]}'
+    skin = io.BytesIO()
+    Image.effect_noise((200, 200), 50).convert('RGB').save(skin, 'JPEG')
+    client.post(f'{url}/art', content=skin.getvalue()).raise_for_status()
+    good = client.get('/api/backup').content
+
+    def version(number):
+        def change(name, data):
+            if not name.endswith('/project.json'):
+                return data
+            album = json.loads(data)
+            assert album.pop('schemaVersion') == 1
+            return json.dumps({**album, **({'schemaVersion': number} if number else {})})
+        return client.post('/api/backup', content=remade(good, change))
+    assert version(None).json() == {'count': 1}
+    assert version(2).status_code == 400 and 'newer version' in version(2).json()['detail']
+    for ending in ('.jpg', '.preview.webp'):
+        for damage in (lambda data: data[:len(data) // 2], lambda data: b'GIF89a' + data[6:]):
+            bad = remade(good, lambda name, data: damage(data) if name.endswith(ending) else data)
+            assert client.post('/api/backup', content=bad).status_code == 400
+    assert len(client.get('/api/projects').json()) == 2
+
+
+def test_going_back_restores_the_shop_even_within_a_second(client, project, monkeypatch):
+    url = f'/api/projects/{project["id"]}'
+    size = {'format': 'pdf', 'layout': 'double', 'cover': 'apart', 'inner': False, 'bleed': 3,
+            'coverBleed': 3, 'width': 200, 'height': 200, 'coverWidth': 410, 'coverHeight': 200}
+    monkeypatch.setattr(server.time, 'time', lambda: 1.8e9)
+    rev = client.put(url, json={**project, 'print': {'shop': 'saal', **size}}).json()['rev']
+    client.put(url, json={**project, 'rev': rev, 'name': 'Two'}).raise_for_status()
+    first = client.get(f'{url}/versions').json()[-1]['at']
+    client.post(f'{url}/versions/{first}').raise_for_status()
+    assert client.get(url).json()['print']['shop'] == 'saal'
+    client.post(f'{url}/versions/{first}').raise_for_status()
+    found = client.get(f'{url}/versions').json()
+    assert len(found) == 3 and 'Two' in [v['name'] for v in found]
+
+
+def test_start_removes_what_a_crash_left(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, 'DATA', tmp_path)
+    album = tmp_path / 'projects' / 'a'
+    keep = [album / 'project.json', album / 'prints' / 'x.jpg', album / 'art' / 'x.png',
+            album / 'export.mcfx', tmp_path / 'layouts.json']
+    lose = [tmp_path / 'restore-1' / 'backup.zip', album / 'work-1' / 'x', album / 'art' / 'x.raw',
+            album / 'export.mcfx.part', album / '.project.json.1.part']
+    for path in keep + lose:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    with TestClient(server.app):
+        assert all(p.exists() for p in keep) and not any(p.exists() for p in lose)
+        assert not (album / 'work-1').exists() and not (tmp_path / 'restore-1').exists()
+
+
+def test_health_needs_no_password(client, monkeypatch):
+    monkeypatch.setattr(server, 'PASSWORD', 'secret')
+    assert client.get('/healthz').json() == {'ok': True}
+    assert client.get('/api/projects').status_code == 401
+
+
+def test_log_hides_shared_links(caplog):
+    log = logging.getLogger('uvicorn.access')
+    was, log.propagate = log.propagate, True
+    try:
+        with caplog.at_level('INFO', 'uvicorn.access'):
+            log.info('%s - "%s %s HTTP/%s" %d', '1.2.3.4:5', 'GET', '/share/abc/s3cret/album?v=2',
+                     '1.1', 200)
+    finally:
+        log.propagate = was
+    assert 's3cret' not in caplog.text and '/share/abc/[hidden]/album?v=2' in caplog.text

@@ -4,6 +4,7 @@ import base64
 import errno
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -27,6 +28,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from lxml import etree
+from PIL import Image
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 from starlette.background import BackgroundTask
 
@@ -49,7 +51,27 @@ MAX_TEMPLATE = 300 * 1024 * 1024
 MAX_BACKUP = 2 * 1024 ** 3
 
 noodle = httpx.AsyncClient(base_url=f'{URL}/api', headers={'x-api-key': KEY}, timeout=60)
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@asynccontextmanager
+async def lifespan(_):
+    await asyncio.to_thread(safekeeping.sweep, DATA)
+    yield
+    await noodle.aclose()
+    await artwork.web.aclose()
+
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+
+def hide_links(record):
+    """Who can read the log must not get the links of shared albums with it."""
+    record.args = tuple(re.sub(r'(/share/[^/]*/)[^/?]+', r'\1[hidden]', a) if isinstance(a, str)
+                        else a for a in record.args or ())
+    return True
+
+
+logging.getLogger('uvicorn.access').addFilter(hide_links)
 jobs = {}
 # Some requests run in threads of their own. Whoever reads a file and writes it back holds the lock
 # of that album, and never during an `await`, because others then wait for it on the event loop.
@@ -77,7 +99,7 @@ def too_many(what, visitor, count=False, limit=20, seconds=60):
 
 
 # What the shared page needs, besides its own addresses. There is nothing private in these.
-PUBLIC = re.compile(r'/(?:style\.css|view\.js|draw\.js|adjust\.js|geometry\.js|'
+PUBLIC = re.compile(r'/(?:healthz|style\.css|view\.js|draw\.js|adjust\.js|geometry\.js|'
                     r'fonts/[\w-]+\.woff2|fonts/print/[\w-]+\.ttf)')
 
 Color = Annotated[str, Field(pattern=r'^#[0-9a-fA-F]{6}$')]
@@ -297,6 +319,11 @@ async def guard(request: Request, call_next):
     return response
 
 
+@app.get('/healthz')
+async def healthz():
+    return {'ok': True}
+
+
 class Gone(HTTPException):
     """Noodle has no such thing (any more)."""
 
@@ -445,7 +472,7 @@ def product_of(folder):
 
 
 def store(folder, data):
-    safekeeping.write(folder / 'project.json', data)
+    safekeeping.write(folder / 'project.json', {**data, 'schemaVersion': safekeeping.SCHEMA})
 
 
 @app.get('/api/projects')
@@ -697,15 +724,35 @@ def backup():
                         media_type='application/zip', background=BackgroundTask(path.unlink))
 
 
-def adopt(folder):
-    """Check one album of a backup, make it complete and add it to the list."""
-    book = measure(folder / 'template.mcfx')
-    design = Design(**{**safekeeping.read(folder / 'project.json'), 'by': ''})
-    if set(design.spreads) != set(page_keys(book)):
-        raise ValueError('The pages do not match the book')
+class TooNew(ValueError):
+    pass
+
+
+def check_art(folder):
+    """Every piece of artwork is complete and can be opened."""
     for path in folder.glob('art/*.json'):
         if str(Art(**safekeeping.read(path)).id) != path.stem:
             raise ValueError('Artwork with a wrong name')
+    for path in folder.glob('art/*'):
+        kind = {'.jpg': 'JPEG', '.png': 'PNG', '.webp': 'WEBP'}.get(path.suffix)
+        if kind:
+            try:
+                with Image.open(path, formats=[kind]) as image:
+                    image.load()
+            except (OSError, SyntaxError, Image.DecompressionBombError) as error:
+                raise ValueError('Damaged artwork') from error
+
+
+def adopt(folder):
+    """Check one album of a backup, make it complete and add it to the list."""
+    book = measure(folder / 'template.mcfx')
+    found = safekeeping.read(folder / 'project.json')
+    if found.get('schemaVersion', 1) > safekeeping.SCHEMA:
+        raise TooNew('This backup was made by a newer version of this app. Update the app first')
+    design = Design(**{**found, 'by': ''})
+    if set(design.spreads) != set(page_keys(book)):
+        raise ValueError('The pages do not match the book')
+    check_art(folder)
     for path in safekeeping.versions(folder):
         old = Design(**safekeeping.read(path))
         if set(old.spreads) != set(design.spreads):
@@ -761,6 +808,8 @@ async def restore(request: Request):
                 out.write(chunk)
         try:
             return {'count': await asyncio.to_thread(bring_back, source, target)}
+        except TooNew as error:
+            raise HTTPException(400, str(error)) from error
         except (zipfile.BadZipFile, ValidationError, ValueError, KeyError, TypeError,
                 RuntimeError, zlib.error, FileNotFoundError, HTTPException) as error:
             raise HTTPException(400, 'That is not a complete backup made by this app; '

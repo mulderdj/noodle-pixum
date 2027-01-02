@@ -12,7 +12,8 @@ from pathlib import Path
 
 HOUR, DAY = 3600, 86400
 KEEP = 30 * DAY
-DESIGN = ('name', 'photos', 'adjust', 'guides', 'styles', 'spreads')  # what going back restores
+SCHEMA = 1  # of project.json; albums from before this number have none
+DESIGN = ('name', 'photos', 'adjust', 'guides', 'styles', 'print', 'spreads')  # what going back restores
 MAX_FILE = 300 * 1024 * 1024
 MAX_BACKUP, MAX_FILES = 4 * 1024 ** 3, 10000  # when unpacked
 ID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
@@ -56,6 +57,16 @@ def readable(paths):
             logging.getLogger('uvicorn.error').warning('Cannot read %s: %s', path, error)
 
 
+def sweep(data):
+    """Remove what a crash left half done. Only for the start, when nothing else is running."""
+    for path in [*data.glob('restore-*'), *data.glob('projects/*/work-*')]:
+        shutil.rmtree(path, ignore_errors=True)
+    for pattern in ('.*.part', 'projects/*/.*.part', 'projects/*/versions/.*.part',
+                    'projects/*/export*.part*', 'projects/*/art/*.raw', 'projects/*/art/*.drawn'):
+        for path in data.glob(pattern):
+            path.unlink(missing_ok=True)
+
+
 def versions(folder):
     """Earlier states of an album, newest first, named after the second they were saved."""
     return sorted((folder / 'versions').glob('*.json'), key=lambda p: int(p.stem), reverse=True)
@@ -68,7 +79,10 @@ def remember(folder, data, always=False):
     if not always and data['saved'] - last < HOUR and now - data['saved'] < HOUR:
         return
     (folder / 'versions').mkdir(exist_ok=True)
-    write(folder / 'versions' / f'{int(data["saved"])}.json', data)
+    at = int(data['saved'])
+    while (folder / 'versions' / f'{at}.json').exists():  # going back twice in one second
+        at += 1
+    write(folder / 'versions' / f'{at}.json', data)
     days = set()
     for path in versions(folder):  # all of the last day, then the last one of each day
         age, day = now - int(path.stem), int(path.stem) // DAY

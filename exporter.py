@@ -168,6 +168,10 @@ def build(template, project, prints, folder, output, artwork=()):
 
     album = Album(template)
     warnings = []
+
+    def warn(text, item=None, known=False):
+        """`known`: the editor has already shown this in its check before the export."""
+        warnings.append({'text': f'{label}: {text}', 'page': key, 'item': item, 'known': known})
     page_width, page_height = album.page_size(1)
     cover_width, cover_height = album.page_size('cover')
     for key, spread in project['spreads'].items():
@@ -194,7 +198,7 @@ def build(template, project, prints, folder, output, artwork=()):
                 continue
             path, change = pick(image)
             if not path:
-                warnings.append(f'{label}: the background image{named(image)} is missing')
+                warn(f'the background image{named(image)} is missing')
                 continue
             x, width, height = places[side]
             dpi = album.add_photo(page, path, *_bled((x, 0, width, height), sheet, bleed),
@@ -203,7 +207,7 @@ def build(template, project, prints, folder, output, artwork=()):
                                   opacity=image['opacity'], z=z)
             z += 1
             if dpi < LOW_DPI:
-                warnings.append(f'{label}: the background prints at only {dpi:.0f} dpi')
+                warn(f'the background prints at only {dpi:.0f} dpi', known=True)
         items = spread['items']
         # Fotowelt itself numbers texts from 7000; do so too unless one lies under a photo.
         top_texts = len(items)
@@ -225,16 +229,17 @@ def build(template, project, prints, folder, output, artwork=()):
                 album.add_photo(page, swatch(folder, item['color'], *box[2:]),
                                 *box, rotation=rotation, z=order, **_look(item))
             elif not item['asset']:
-                warnings.append(f'{label}: an empty photo frame was left out')
+                warn('an empty photo frame was left out', item['id'], known=True)
             elif not pick(item)[0]:
-                warnings.append(f'{label}: the photo{named(item)} could not be downloaded or is '
-                                'damaged, so it is missing')
+                warn(f'the photo{named(item)} could not be downloaded or is damaged, so it is '
+                     'missing', item['id'])
             else:
                 path, change = pick(item)
                 dpi = album.add_photo(page, path, *box, enhance=not change,
                                       focus=(item['fx'], item['fy']), zoom=item['zoom'],
                                       rotation=rotation, z=order, **_look(item))
                 if dpi < LOW_DPI:
-                    warnings.append(f'{label}: the photo{named(item)} prints at only {dpi:.0f} dpi')
+                    warn(f'the photo{named(item)} prints at only {dpi:.0f} dpi', item['id'],
+                         known=True)
     album.save(output)
     return warnings

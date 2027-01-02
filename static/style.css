@@ -40,12 +40,20 @@ input[type=checkbox], input[type=range] { accent-color:var(--accent); padding:0 
 #home h1 { font-size:30px; margin:0 0 16px }
 #home h2 { font-size:19px; margin:0 }
 .project { display:flex; gap:8px; align-items:center; padding:14px 0; border-bottom:1px solid var(--line) }
-.project div { flex:1; min-width:0 }
+.project { flex-wrap:wrap }
+.project > div { flex:1; min-width:0 }
+.project > div { flex-basis:220px }
 .project strong { display:block; overflow-wrap:anywhere; font-size:16px }
 .project small, #home p { color:var(--soft) }
 #create { display:grid; gap:14px; margin-top:32px; padding:24px; background:var(--hover); border-radius:22px }
 #create label { display:grid; gap:4px }
 #create p { margin:0 }
+#trash { margin-top:20px }
+#trash summary { cursor:pointer; color:var(--soft) }
+#backup { margin-top:20px; padding:24px; background:var(--hover); border-radius:22px }
+#backup h2 { margin-top:0 }
+.link { display:inline; padding:0; border:0; border-radius:0; background:none; color:var(--accent); text-align:left; text-decoration:underline; white-space:normal }
+.link:hover { background:none }
 #create button { justify-self:start }
 
 #editor { display:grid; grid-template:auto minmax(0,1fr) / 212px minmax(0,1fr) 262px; height:100dvh; padding-bottom:8px }
@@ -125,7 +133,11 @@ dialog::backdrop { background:#0008 }
 #changing th, #changing td { text-align:left; vertical-align:top; padding:6px 10px 6px 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere }
 #changing th:first-child { white-space:nowrap; padding-right:16px }
 #changing .actions, #conflict .actions { margin-top:16px }
-#changing h2, #conflict h2, #exporting h2 { margin:0 0 10px }
+#warnings li { margin-bottom:4px }
+#history .actions { margin-top:16px }
+#history { width:min(540px,94vw) }
+#versions { max-height:50vh; overflow:auto }
+#changing h2, #history h2, #conflict h2, #exporting h2 { margin:0 0 10px }
 #warnings { max-height:40vh; overflow:auto; padding-left:18px; overflow-wrap:anywhere }
 #picker, #gallery { width:min(1100px,94vw); max-width:none; height:88vh; padding:0; overflow:hidden }
 #picker[open], #gallery[open] { display:flex; flex-direction:column }

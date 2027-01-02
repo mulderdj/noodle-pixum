@@ -47,12 +47,46 @@ const showHome = guarded(async () => {
       el('small', { textContent: `${p.book.pages} pages, ${p.book.width} × ${p.book.height} mm, saved ${new Date(p.saved * 1000).toLocaleString()}` })),
     el('button', { textContent: 'Open', onclick: () => open(p.id) }),
     el('button', { textContent: 'Change product', onclick: () => changeProduct(p.id) }),
+    el('button', { textContent: 'Versions', onclick: () => showVersions(p.id) }),
     el('button', { textContent: 'Delete', onclick: guarded(async () => {
-      if (!confirm(`Delete “${p.name}”? This cannot be undone.`)) return;
+      if (!confirm(`Move “${p.name}” to the trash? You can restore it for 30 days.`)) return;
       await api(`projects/${p.id}`, { method: 'DELETE' });
       showHome();
     }) }))));
   if (!list.length) $('projects').append(el('p', { textContent: 'No albums yet. Create one below.' }));
+  const gone = await api('trash');
+  $('trash').hidden = !gone.length;
+  $('trash').firstElementChild.textContent = `Trash (${gone.length})`;
+  $('trashed').replaceChildren(...gone.map((p) => el('div', { className: 'project' },
+    el('div', {}, el('strong', { textContent: p.name }), el('small', { textContent: `Deleted ${new Date(p.deleted * 1000).toLocaleString()}, kept for 30 days` })),
+    el('button', { textContent: 'Restore', onclick: guarded(async () => { await api(`trash/${p.id}/restore`, { method: 'POST' }); showHome(); }) }),
+    el('button', { textContent: 'Delete for good', onclick: guarded(async () => {
+      if (!confirm(`Delete “${p.name}” for good? This cannot be undone.`)) return;
+      await api(`trash/${p.id}`, { method: 'DELETE' });
+      showHome();
+    }) }))));
+});
+const showVersions = guarded(async (id) => {
+  const list = await api(`projects/${id}/versions`);
+  $('versions').replaceChildren(...list.map((v) => el('div', { className: 'project' },
+    el('div', {}, el('strong', { textContent: new Date(v.at * 1000).toLocaleString() }), el('small', { textContent: `${v.name}, ${v.items} item${v.items === 1 ? '' : 's'}` })),
+    el('button', { textContent: 'Go back to this', onclick: guarded(async () => {
+      await api(`projects/${id}/versions/${v.at}`, { method: 'POST' });
+      $('history').close();
+      await open(id);
+    }) }))));
+  if (!list.length) $('versions').append(el('p', { textContent: 'None yet. The first one is kept after you start working on the album.' }));
+  if (!$('history').open) $('history').showModal();
+});
+$('history-close').onclick = () => $('history').close();
+$('restore').onchange = guarded(async () => {
+  const file = $('restore').files[0];
+  $('restore').value = '';
+  if (!file) return;
+  toast('Restoring…');
+  const { count } = await api('backup', { method: 'POST', body: file });
+  await showHome();
+  toast(`Restored ${count} album${count === 1 ? '' : 's'}`);
 });
 $('create').onsubmit = guarded(async (event) => {
   event.preventDefault();
@@ -170,6 +204,7 @@ const info = (asset) => project.photos.find((p) => p.id === asset) || artwork(as
 const source = (asset, size) => (artwork(asset) ? `api/projects/${project.id}/art/${asset}?size=${size}` : `api/image/${asset}?size=${size}&v=${versions.get(asset) || ''}`);
 /* Changes made in Noodle give a photo a new version, and so a new address. */
 const versions = new Map();
+let lost = new Set(); // photos that are no longer in Noodle
 let checking = false;
 async function checkPhotos() {
   const mine = project;
@@ -179,6 +214,7 @@ async function checkPhotos() {
     const facts = await api('photos/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mine.photos.map((p) => p.id)) });
     let changed = false, resized = false;
     if (mine !== project) return;
+    lost = new Set(Object.keys(facts).length ? mine.photos.map((p) => p.id).filter((id) => !facts[id]) : []);
     for (const p of mine.photos) {
       const now = facts[p.id];
       if (!now) continue;
@@ -1040,15 +1076,84 @@ $('change-cancel').onclick = () => $('changing').close();
 
 /* ---------- Export ---------- */
 $('close').onclick = () => $('exporting').close();
+/* Does a text need more room than its box? Measured at 4 pixels per mm. */
+function overflows(i) {
+  const node = drawItem({ ...i, r: 0 }, 4, 'preview'), text = node.firstElementChild;
+  Object.assign(node.style, { visibility: 'hidden', left: 0, top: 0 });
+  Object.assign(text.style, { position: 'static', overflow: 'visible' });
+  document.body.append(node);
+  const over = text.offsetHeight > i.h * 4 + 4 || text.scrollWidth > i.w * 4 + 4;
+  node.remove();
+  return over;
+}
+function problems() {
+  const found = [], blank = [], credits = new Map();
+  const title = (k) => (k === 'cover' ? 'Cover' : `Page${label(k).includes('–') ? 's' : ''} ${label(k)}`);
+  for (const k of ['cover', ...Object.keys(project.spreads).filter((n) => n !== 'cover').sort((a, b) => a - b)]) {
+    const { items: list, background } = project.spreads[k], size = sheetSize(k);
+    const add = (text, item) => found.push({ text: `${title(k)}: ${text}`, page: k, item });
+    const picture = (i, name, item) => {
+      const sharp = dpi(i), art = artwork(i.asset);
+      if (lost.has(i.asset)) add(`${name} is no longer in Noodle`, item);
+      else if (sharp && sharp < 150) add(`${name} prints at only ${Math.round(sharp)} dpi and may look blurry`, item);
+      if (art?.credit && !credits.has(art.id)) credits.set(art.id, { text: `Name the maker somewhere in the book: “${art.name}” by ${art.by || 'unknown'}, ${art.license}, ${art.page}`, page: k, item });
+    };
+    for (const [side, image] of Object.entries(background.images)) picture(backdrop(k, side), 'the background image');
+    for (const i of list) {
+      if (i.type === 'photo' && !i.asset) add('an empty photo frame will be left out', i.id);
+      else if (i.type === 'photo') picture(bled(i, k), info(i.asset)?.name ? `“${info(i.asset).name}”` : 'a photo', i.id);
+      else if (i.type === 'text' && i.text.trim()) {
+        const b = bounds(i), name = `the text “${i.text.trim().slice(0, 30)}”`;
+        if (i.text === 'Your text' || i.text === 'Caption') add(`${name} is still the example`, i.id);
+        if (overflows(i)) add(`${name} does not fit in its box`, i.id);
+        if (b.x < 4.9 || b.y < 4.9 || b.r > size.w - 4.9 || b.b > size.h - 4.9) add(`${name} is too close to the edge`, i.id);
+        else if (b.x < size.w / 2 - 0.1 && b.r > size.w / 2 + 0.1) add(`${name} runs across the ${k === 'cover' ? 'spine' : 'fold'}`, i.id);
+      }
+    }
+    for (const side of k === 'cover' ? ['both'] : ['left', 'right'].filter((n) => hasSide(k, n))) {
+      const space = area(k, side), used = list.some((i) => { const b = bounds(i); return b.x < space.x + space.w - 0.5 && b.r > space.x + 0.5; });
+      if (!used && !background.images.both && !background.images[side] && !background[side] && !(k === 'cover' && background.left)) {
+        if (k === 'cover') add('still empty'); else blank.push([k, Number(k) + (side === 'right' ? 1 : 0)]);
+      }
+    }
+  }
+  const runs = []; // 1, 2, 3, 5 reads as 1–3, 5
+  for (const [, n] of blank) { if (runs.at(-1)?.[1] === n - 1) runs.at(-1)[1] = n; else runs.push([n, n]); }
+  if (blank.length) found.push({ text: `Still empty: page${blank.length > 1 ? 's' : ''} ${runs.map(([a, b]) => (a === b ? a : `${a}–${b}`)).join(', ')}`, page: blank[0][0] });
+  return [...found, ...credits.values()];
+}
+/* Show a problem on its page, with the item selected. */
+function visit({ page, item, asset }) {
+  const uses = (k) => [...project.spreads[k].items, ...Object.values(project.spreads[k].background.images)].some((i) => i.asset === asset);
+  const k = page ?? Object.keys(project.spreads).find(uses);
+  if (!project.spreads[k]) return;
+  $('exporting').close();
+  key = k; cropping = null;
+  selected = new Set(items().filter((i) => (item ? i.id === item : asset && i.asset === asset)).map((i) => i.id));
+  drawAll();
+}
+const showProblems = (list) => $('warnings').replaceChildren(...list.map((w) => el('li', {}, typeof w === 'string' ? w : el('button', { className: 'link', textContent: w.text, title: 'Show it on the page', onclick: () => visit(w) }))));
 $('export').onclick = guarded(async () => {
   await flush();
+  const found = problems();
+  if (!found.length) return runExport();
+  $('exporting-product').textContent = project.product ? `Product: ${project.product}` : '';
+  $('progress').textContent = `${found.length} thing${found.length > 1 ? 's' : ''} to check first. Click one to go to it.`;
+  showProblems(found);
+  $('download').hidden = true;
+  $('go').hidden = false;
+  if (!$('exporting').open) $('exporting').showModal();
+});
+$('go').onclick = () => runExport();
+const runExport = guarded(async () => {
+  $('go').hidden = true;
   const path = `projects/${project.id}/export`;
   await api(path, { method: 'POST' });
   $('warnings').replaceChildren();
   $('download').hidden = true;
   $('exporting-product').textContent = project.product ? `Product: ${project.product}` : '';
   $('progress').textContent = 'Starting…';
-  $('exporting').showModal();
+  if (!$('exporting').open) $('exporting').showModal();
   try {
     while ($('exporting').open) {
       const job = await api(path).catch((e) => { if (e.status) throw e; return null; });
@@ -1059,7 +1164,7 @@ $('export').onclick = guarded(async () => {
       else {
         if (job.state !== 'ready') throw new Error(job.error || 'The export stopped');
         $('progress').textContent = 'Ready. Open the file in Pixum Fotowelt, check every page, and order there.';
-        $('warnings').replaceChildren(...job.warnings.map((w) => el('li', { textContent: w })));
+        showProblems(job.warnings.filter((w) => !w.known));
         $('download').href = `api/${path}.mcfx`;
         $('download').hidden = false;
         return;

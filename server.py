@@ -12,6 +12,8 @@ import sqlite3
 import tempfile
 import time
 import uuid
+import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
@@ -22,16 +24,19 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from lxml import etree
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+from starlette.background import BackgroundTask
 
 import artwork
 import exporter
 import resize
+import safekeeping
 from mcfx_writer import Album
 
 URL = os.environ.get('NOODLE_URL', '').rstrip('/')
 KEY = os.environ.get('NOODLE_API_KEY', '')
 PASSWORD = os.environ.get('APP_PASSWORD', '')
+LISTEN = os.environ.get('LISTEN', '').strip('[]')  # set by docker-compose.yml
 DATA = Path(os.environ.get('DATA_DIR', 'data'))
 MAX_TEMPLATE = 300 * 1024 * 1024
 
@@ -115,6 +120,21 @@ class Photo(BaseModel):
     taken: str = Field('', max_length=40)
 
 
+class Art(BaseModel):
+    """The facts artwork.keep stores beside an image, checked when a backup is restored."""
+    id: uuid.UUID
+    source: str = Field(max_length=40)
+    name: str = Field(max_length=1000)
+    by: str = Field(max_length=1000)
+    license: str = Field(max_length=200)
+    licenseUrl: str = Field(max_length=2000)
+    page: str = Field(max_length=2000)
+    credit: bool
+    w: int
+    h: int
+    added: float
+
+
 class Design(BaseModel):
     rev: int
     by: str = Field('', max_length=40)  # the window that saves
@@ -126,6 +146,9 @@ class Design(BaseModel):
 
 @app.middleware('http')
 async def guard(request: Request, call_next):
+    if not PASSWORD and LISTEN not in ('', 'localhost', '::1') and not LISTEN.startswith('127.'):
+        return Response('Other devices can reach this app, so it needs a password. '
+                        'Set APP_PASSWORD in .env and start it again.', 503)
     if PASSWORD:
         try:
             given = base64.b64decode(request.headers.get('authorization', '')[6:]).split(b':', 1)[1]
@@ -239,9 +262,7 @@ def product_of(folder):
 
 
 def store(folder, data):
-    partial = folder / 'project.json.part'
-    partial.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-    partial.replace(folder / 'project.json')
+    safekeeping.write(folder / 'project.json', data)
 
 
 @app.get('/api/projects')
@@ -262,6 +283,14 @@ async def receive(request, path):
             if size > MAX_TEMPLATE:
                 raise HTTPException(413, 'That template is too large')
             out.write(chunk)
+    return measure(path)
+
+
+def page_keys(book):
+    return ['cover', *map(str, range(0, book['pages'] + 1, 2))]
+
+
+def measure(path):
     try:
         album = Album(path)
         (width, height), (cover_w, cover_h) = album.page_size(1), album.page_size('cover')
@@ -285,7 +314,7 @@ async def create(request: Request, name: Annotated[str, Field(min_length=1, max_
                 'book': book,
                 'spreads': {key: {'background': {'left': None, 'right': None, 'images': {}},
                                   'items': []}
-                            for key in ['cover', *map(str, range(0, book['pages'] + 1, 2))]}}
+                            for key in page_keys(book)}}
         store(folder, data)
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)
@@ -312,6 +341,8 @@ async def save(project: uuid.UUID, design: Design):
         raise HTTPException(409, 'This album was changed in another window')
     if set(design.spreads) != set(data['spreads']):
         raise HTTPException(400, 'The pages do not match this book')
+    if data['rev'] > 1:  # the album as it was created is empty
+        safekeeping.remember(folder, data)
     data.update(design.model_dump(mode='json'), rev=data['rev'] + 1, saved=time.time())
     store(folder, data)
     return {'rev': data['rev']}
@@ -376,8 +407,130 @@ async def change_product(project: uuid.UUID, request: Request, check: bool = Fal
 def delete(project: uuid.UUID):
     if jobs.get(project, {}).get('state') == 'running':
         raise HTTPException(409, 'This album is being exported. Wait until that is done')
-    shutil.rmtree(folder_of(project))
+    safekeeping.discard(folder_of(project), DATA / 'trash')
+    jobs.pop(project, None)
     return {}
+
+
+@app.get('/api/trash')
+def trash():
+    return safekeeping.discarded(DATA / 'trash')
+
+
+def trashed(project):
+    folder = DATA / 'trash' / str(project)
+    if not folder.exists():
+        raise HTTPException(404, 'Album not found')
+    return folder
+
+
+@app.post('/api/trash/{project}/restore')
+def untrash(project: uuid.UUID):
+    folder = trashed(project)
+    if (DATA / 'projects' / folder.name).exists():
+        raise HTTPException(409, 'This album is already in the list')
+    safekeeping.recover(folder, DATA / 'projects')
+    return {}
+
+
+@app.delete('/api/trash/{project}')
+def erase(project: uuid.UUID):
+    shutil.rmtree(trashed(project))
+    return {}
+
+
+@app.get('/api/projects/{project}/versions')
+def versions(project: uuid.UUID):
+    found = []
+    for path in safekeeping.versions(folder_of(project)):
+        data = safekeeping.read(path)
+        found.append({'at': int(path.stem), 'name': data['name'],
+                      'items': sum(len(s['items']) for s in data['spreads'].values())})
+    return found
+
+
+@app.post('/api/projects/{project}/versions/{at}')
+async def go_back(project: uuid.UUID, at: int):
+    # No await, so that this cannot interleave with a save.
+    folder = folder_of(project)
+    path, data = folder / 'versions' / f'{at}.json', load(folder)
+    if not path.exists():
+        raise HTTPException(404, 'That version is no longer there')
+    old = safekeeping.read(path)
+    safekeeping.remember(folder, data, always=True)
+    store(folder, {**data, **{k: old.get(k) for k in ('name', 'photos', 'adjust', 'spreads')},
+                   'rev': data['rev'] + 1, 'by': '', 'saved': time.time()})
+    return {}
+
+
+@app.get('/api/backup')
+def backup():
+    DATA.mkdir(exist_ok=True)
+    for old in DATA.glob('backup-*.zip'):  # of a download that was broken off
+        if time.time() - old.stat().st_mtime > safekeeping.DAY:
+            old.unlink(missing_ok=True)
+    handle, path = tempfile.mkstemp(prefix='backup-', suffix='.zip', dir=DATA)
+    os.close(handle)
+    path = Path(path)
+    try:
+        safekeeping.pack(DATA / 'projects', path)
+    except BaseException as error:
+        path.unlink(missing_ok=True)
+        if getattr(error, 'errno', None) == errno.ENOSPC:
+            raise HTTPException(507, 'The disk of the server is full') from error
+        raise
+    return FileResponse(path, filename=f'albums-{time.strftime("%Y-%m-%d")}.zip',
+                        media_type='application/zip', background=BackgroundTask(path.unlink))
+
+
+def adopt(folder):
+    """Check one album of a backup, make it complete and add it to the list."""
+    book = measure(folder / 'template.mcfx')
+    design = Design(**{**safekeeping.read(folder / 'project.json'), 'by': ''})
+    if set(design.spreads) != set(page_keys(book)):
+        raise ValueError('The pages do not match the book')
+    for path in folder.glob('art/*.json'):
+        if str(Art(**safekeeping.read(path)).id) != path.stem:
+            raise ValueError('Artwork with a wrong name')
+    for path in safekeeping.versions(folder):
+        old = Design(**safekeeping.read(path))
+        if set(old.spreads) != set(design.spreads):
+            raise ValueError('A version does not match the book')
+        safekeeping.write(path, {**old.model_dump(mode='json'), 'saved': int(path.stem)})
+    made = safekeeping.new_name(folder, DATA / 'projects')
+    data = {**design.model_dump(mode='json'), 'id': made, 'rev': 2, 'saved': time.time(),
+            'book': book}
+    if made != folder.name:
+        data['name'] = f'{data["name"][:180]} (restored)'
+    store(folder, data)
+    return made
+
+
+def bring_back(source, target):
+    folders = safekeeping.unpack(source, target)
+    names = [adopt(folder) for folder in folders]  # all of them are good before any is added
+    (DATA / 'projects').mkdir(exist_ok=True)
+    for folder, name in zip(folders, names):
+        folder.rename(DATA / 'projects' / name)
+    return len(names)
+
+
+@app.post('/api/backup')
+async def restore(request: Request):
+    """The request body is a backup made by this app."""
+    DATA.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='restore-', dir=DATA) as temp:
+        source, target = Path(temp) / 'backup.zip', Path(temp) / 'albums'
+        target.mkdir()
+        with open(source, 'wb') as out:
+            async for chunk in request.stream():
+                out.write(chunk)
+        try:
+            return {'count': await asyncio.to_thread(bring_back, source, target)}
+        except (zipfile.BadZipFile, ValidationError, ValueError, KeyError, TypeError,
+                RuntimeError, zlib.error, FileNotFoundError, HTTPException) as error:
+            raise HTTPException(400, 'That is not a complete backup made by this app; '
+                                     'nothing was restored') from error
 
 
 Query = Annotated[str, Field(min_length=1, max_length=200)]
@@ -513,9 +666,10 @@ async def run_export(job, folder):
                 else:
                     kind, made = await prepare(asset, changes, work, prints, pool)
                     if kind in ('fullsize', 'preview'):
-                        job['warnings'].append(
-                            f'The original of “{names.get(asset) or asset}” could not be used, '
-                            f"so Noodle's {kind} version was")
+                        job['warnings'].append({
+                            'text': f'The original of “{names.get(asset) or asset}” could not be '
+                                    f"used, so Noodle's {kind} version was",
+                            'asset': asset})
             files.update({(asset, name): path for name, path in made.items()})
             job['done'] += 1
 
@@ -525,11 +679,6 @@ async def run_export(job, folder):
         job['warnings'] += await asyncio.to_thread(
             exporter.build, folder / 'template.mcfx', data, files, work, work / 'export.mcfx', art)
         (work / 'export.mcfx').replace(folder / 'export.mcfx')
-        for image in art.values():
-            if image['credit']:
-                job['warnings'].append(
-                    f'Name the maker somewhere in the book: “{image["name"]}” by '
-                    f'{image["by"] or "unknown"}, {image["license"]}, {image["page"]}')
         used = set(files.values())
         for path in prints.iterdir():
             if path not in used:

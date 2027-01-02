@@ -1,10 +1,12 @@
 import errno
 import io
+import json
 import os
 import shutil
 import sqlite3
 import time
 import uuid
+import zipfile
 
 import httpx
 import pytest
@@ -87,8 +89,9 @@ def test_design_survives_save_and_export(client, project):
     while (job := client.get(f'{url}/export').json())['state'] == 'running':
         time.sleep(.05)
     assert job['state'] == 'ready', job
-    assert any('preview' in w or 'fullsize' in w for w in job['warnings'])
-    assert any('empty photo frame' in w for w in job['warnings'])
+    assert any('fullsize' in w['text'] for w in job['warnings'])
+    assert any('empty photo frame' in w['text'] and w['page'] == '2' and w['known']
+               for w in job['warnings'])
 
     reply = client.get(f'{url}/export.mcfx')
     assert 'Trip_ 2026.mcfx' in reply.headers['content-disposition'].replace('%20', ' ')
@@ -210,7 +213,7 @@ def test_a_damaged_photo_does_not_stop_the_export(client, project, change):
     client.put(url, json=project).raise_for_status()
     job = export(client, url)
     assert job['state'] == 'ready' and len(pictures(project, ('pagenr', '2'))[1]) == 2
-    assert any('beach.jpg' in w and 'fullsize' in w for w in job['warnings'])
+    assert any('beach.jpg' in w['text'] and w['asset'] == CUT for w in job['warnings'])
 
 
 def test_next_export_only_makes_what_changed(client, project, monkeypatch):
@@ -264,6 +267,94 @@ def test_saving_from_two_windows(client, project):
     made = client.post(f'{url}/copy', json=mine).json()['id']
     assert client.get(f'/api/projects/{made}').json()['name'] == 'Mine (copy)'
     assert client.get(url).json()['name'] == project['name']
+
+
+def test_trash(client, project):
+    url, trash = f'/api/projects/{project["id"]}', f'/api/trash/{project["id"]}'
+    export(client, url)
+    assert client.delete(url).status_code == 200
+    assert client.get(url).status_code == 404 and client.get('/api/projects').json() == []
+    assert [p['id'] for p in client.get('/api/trash').json()] == [project['id']]
+    client.post(f'{trash}/restore').raise_for_status()
+    assert client.get(url).json()['name'] == project['name']
+    assert client.get(f'{url}/export').json() == {'state': 'none'}
+    client.delete(url)
+    path = server.DATA / 'trash' / project['id'] / 'project.json'
+    path.write_text(json.dumps({**json.loads(path.read_text()), 'deleted': time.time() - 31 * 86400}))
+    assert client.get('/api/trash').json() == [] and not path.parent.exists()
+
+
+def test_earlier_versions(client, project, monkeypatch):
+    url, now = f'/api/projects/{project["id"]}', time.time()
+    clock = [now - 40 * 86400]
+    monkeypatch.setattr(time, 'time', lambda: clock[0])
+
+    def save(name, later):
+        clock[0] += later
+        data = client.get(url).json()
+        client.put(url, json={**data, 'name': name}).raise_for_status()
+    save('Old', 0)
+    save('B', 60)
+    clock[0] = now - 3 * 86400 - now % 86400
+    for n in range(3):
+        save(f'Hour {n}', 3700)
+    clock[0] = now
+    save('Today', 0)
+    save('Oops', 60)
+    save('Oops 2', 60)
+    found = client.get(f'{url}/versions').json()
+    assert [v['name'] for v in found] == ['Today', 'Hour 2']  # hourly today, daily before, 30 days
+    client.post(f'{url}/versions/{found[0]["at"]}').raise_for_status()
+    assert client.get(url).json()['name'] == 'Today'
+    assert client.get(f'{url}/versions').json()[0]['name'] == 'Oops 2'
+    assert client.post(f'{url}/versions/12').status_code == 404
+
+
+def test_backup_and_restore(client, project):
+    url = f'/api/projects/{project["id"]}'
+    art = client.post(f'{url}/art', content=picture('PNG')).json()
+    project['spreads']['2']['items'] = [item('photo', asset=art['id'], adjust={'warmth': 9})]
+    for rev in (1, 2):
+        client.put(url, json={**project, 'rev': rev}).raise_for_status()
+    backup = client.get('/api/backup')
+    assert backup.headers['content-type'] == 'application/zip'
+    assert not list(server.DATA.glob('backup-*'))
+    assert client.post('/api/backup', content=backup.content).json() == {'count': 1}
+    assert sorted(p['name'] for p in client.get('/api/projects').json()) == [
+        'Trip: 2026', 'Trip: 2026 (restored)']
+
+    shutil.rmtree(server.DATA)  # a new server
+    client.post('/api/backup', content=backup.content).raise_for_status()
+    data = client.get(url).json()
+    assert data['art'] == [art] and data['book'] == project['book']
+    assert data['spreads']['2']['items'][0]['adjust']['warmth'] == 9
+    assert len(client.get(f'{url}/versions').json()) == 1
+    client.put(url, json=data).raise_for_status()
+    assert export(client, url)['state'] == 'ready'
+
+
+def test_rejects_bad_backups(client, project):
+    good = client.get('/api/backup').content
+
+    def changed(name, body):
+        out = io.BytesIO(good)
+        with zipfile.ZipFile(out, 'a') as file:
+            file.writestr(name, body)
+        return out.getvalue()
+    other = uuid.uuid4()
+    for bad in (b'no zip', changed('../x.json', '{}'), changed(f'{other}/project.json', '{}'),
+                changed(f'{project["id"]}/art/{other}.json', '{"id": 1}'), good[:-500]):
+        assert client.post('/api/backup', content=bad).status_code == 400
+    assert len(client.get('/api/projects').json()) == 1 and not list(server.DATA.glob('restore-*'))
+
+
+@pytest.mark.parametrize('listen, status', [('0.0.0.0', 503), ('192.168.1.5', 503), ('', 200),
+                                            ('127.0.0.1', 200), ('[::1]', 200)])
+def test_needs_a_password_on_the_network(client, monkeypatch, listen, status):
+    monkeypatch.setattr(server, 'LISTEN', listen.strip('[]'))
+    assert client.get('/').status_code == status
+    monkeypatch.setattr(server, 'PASSWORD', 'x')
+    assert client.get('/', auth=('me', 'x')).status_code == 200
 
 
 def test_rejects_wild_adjustments(client, project):

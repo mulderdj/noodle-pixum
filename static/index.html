@@ -12,6 +12,7 @@
 <main id="home">
   <h1>Your albums</h1>
   <div id="projects"></div>
+  <details id="trash" hidden><summary></summary><div id="trashed"></div></details>
   <form id="create">
     <h2>New album</h2>
     <label>Name <input name="name" required maxlength="200"></label>
@@ -19,6 +20,12 @@
     <p>In Fotowelt, pick the size, paper and number of pages, then save the empty book as .mcfx. You can move an album to another product later.</p>
     <button class="primary">Create album</button>
   </form>
+  <section id="backup">
+    <h2>Backup</h2>
+    <p>One file with all albums, their artwork and earlier versions. Your photos are not in it; they stay in Noodle.</p>
+    <a class="button" href="api/backup" download>Download a backup</a>
+    <label class="button">Restore a backup <input id="restore" type="file" accept=".zip"></label>
+  </section>
 </main>
 
 <div id="editor" hidden>
@@ -98,6 +105,13 @@
   <div class="actions"><button id="change" class="primary" disabled>Make the copy</button> <button id="change-cancel">Cancel</button></div>
 </dialog>
 
+<dialog id="history">
+  <h2>Earlier versions</h2>
+  <p>Kept every hour while you work, then one a day for 30 days. Going back keeps the present version in this list too.</p>
+  <div id="versions"></div>
+  <div class="actions"><button id="history-close">Close</button></div>
+</dialog>
+
 <dialog id="conflict">
   <h2>Changed in another window</h2>
   <p>This album was changed somewhere else, so your last changes here are not saved.</p>
@@ -109,6 +123,7 @@
   <p id="exporting-product"></p>
   <p id="progress"></p>
   <ul id="warnings"></ul>
+  <button id="go" class="primary" hidden>Export anyway</button>
   <a id="download" class="primary" hidden>Download .mcfx</a>
   <button id="close">Close</button>
 </dialog>

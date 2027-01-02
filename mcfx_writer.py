@@ -258,6 +258,9 @@ class Album:
         shutil.copyfile(self.template, partial)
         try:
             with closing(sqlite3.connect(partial)) as db:
+                # No journal needed: a file that fails is thrown away.
+                db.execute('PRAGMA journal_mode=OFF')
+                db.execute('PRAGMA synchronous=OFF')
                 with db:
                     db.execute("DELETE FROM Files WHERE Filename='data.mcf~'")
                     if self.clear:
@@ -270,10 +273,11 @@ class Album:
                                    "WHERE Filename='folderid.xml'",
                                    (key[0].replace(old_id.encode(), folder_id.encode()),
                                     int(now * 1000)))
+                db.execute('VACUUM')  # before the photos go in, so that they are written once
+                with db:
                     for path, name in self.photos.items():
                         db.execute('INSERT INTO Files VALUES (?, ?, ?)',
                                    (name, path.read_bytes(), int(path.stat().st_mtime * 1000)))
-                db.execute('VACUUM')
             os.replace(partial, output)
         finally:
             partial.unlink(missing_ok=True)

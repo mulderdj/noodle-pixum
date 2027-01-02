@@ -14,6 +14,7 @@
   --accent:#a8c7fa; --on-accent:#001d35; --tonal:#08409a; --on-tonal:#dce8fd; --warn:#f2b8b5; --desk:#0c0c0d;
   --shadow:0 18px 44px rgb(0 0 0 / .5);
 } }
+:root { --cut:color-mix(in srgb, var(--desk) 65%, transparent) }
 * { box-sizing:border-box }
 [hidden] { display:none !important }
 body { margin:0; font:14px/1.4 'DM Sans Variable',system-ui,sans-serif; color:var(--ink); background:var(--chrome) }
@@ -79,8 +80,9 @@ input[type=checkbox], input[type=range] { accent-color:var(--accent); padding:0 
 .ground { position:absolute; top:0; bottom:0 }
 .ground img { position:absolute; max-width:none; pointer-events:none }
 .dead { position:absolute; top:0; bottom:0; background:repeating-linear-gradient(45deg,#e4e8ee 0 8px,#eff2f6 8px 16px); display:grid; place-items:center; color:#5f6368; text-align:center }
-.fold, .safe, .guide { position:absolute; pointer-events:none }
+.fold, .safe, .guide, .trim { position:absolute; pointer-events:none }
 .fold { top:0; bottom:0; border-left:1px dashed #0005 }
+.trim { inset:0; outline:1px solid #e5484d }
 .safe { border:1px dotted #0004 }
 .guide { background:#d6249f; z-index:5 }
 .item { position:absolute }
@@ -122,8 +124,8 @@ dialog::backdrop { background:#0008 }
 #changing table { border-collapse:collapse; width:100%; margin-bottom:12px }
 #changing th, #changing td { text-align:left; vertical-align:top; padding:6px 10px 6px 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere }
 #changing th:first-child { white-space:nowrap; padding-right:16px }
-#changing .actions { margin-top:16px }
-#changing h2, #exporting h2 { margin:0 0 10px }
+#changing .actions, #conflict .actions { margin-top:16px }
+#changing h2, #conflict h2, #exporting h2 { margin:0 0 10px }
 #warnings { max-height:40vh; overflow:auto; padding-left:18px; overflow-wrap:anywhere }
 #picker, #gallery { width:min(1100px,94vw); max-width:none; height:88vh; padding:0; overflow:hidden }
 #picker[open], #gallery[open] { display:flex; flex-direction:column }

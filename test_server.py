@@ -1,3 +1,4 @@
+import errno
 import io
 import os
 import shutil
@@ -16,7 +17,8 @@ from mcfx_writer import END_TAG
 
 TEMPLATE = os.environ.get('MCFX_TEMPLATE', 'template.mcfx')
 pytestmark = pytest.mark.skipif(not os.path.exists(TEMPLATE), reason='set MCFX_TEMPLATE')
-JPEG, HEIC, RAW = (str(uuid.UUID(int=n)) for n in (1, 2, 3))
+JPEG, HEIC, RAW, CUT = (str(uuid.UUID(int=n)) for n in (1, 2, 3, 4))
+asked = []
 
 
 def picture(kind, size=(3000, 2000)):
@@ -28,12 +30,14 @@ def picture(kind, size=(3000, 2000)):
 def noodle(request):
     assert request.headers['x-api-key'] == 'key'
     path = request.url.path
+    asked.append(path)
     if path == '/api/search/metadata':
         return httpx.Response(200, json={'assets': {'nextPage': '2', 'items': [
             {'id': JPEG, 'originalFileName': 'a.jpg', 'width': 3000, 'height': 2000,
              'localDateTime': '2026-01-01T00:00:00'}]}})
     if path.endswith('/original'):
-        body = {JPEG: picture('JPEG'), HEIC: picture('HEIF')}.get(path.split('/')[3], b'raw data')
+        body = {JPEG: picture('JPEG'), HEIC: picture('HEIF'),
+                CUT: picture('JPEG')[:9000]}.get(path.split('/')[3], b'raw data')
         return httpx.Response(200, content=body)
     if path == f'/api/assets/{JPEG}':
         return httpx.Response(200, json={'id': JPEG, 'width': 300, 'height': 200,
@@ -124,7 +128,8 @@ def test_artwork_as_background(client, project):
     root = etree.fromstring(data[:data.index(END_TAG) + len(END_TAG)])
     page = next(p for p in root.iter('page') if p.get('pagenr') == '4')
     color, backdrop, photo = page.findall('area')
-    assert backdrop.find('position').get('width') == page.find('bundlesize').get('width')
+    width = float(page.find('bundlesize').get('width'))
+    assert float(backdrop.find('position').get('width')) == width + 60  # 3 mm at both ends
     assert backdrop.find('decoration').get('alpha') == '0.4'
     assert paper['id'] in backdrop.find('image').get('filename')
 
@@ -156,6 +161,109 @@ def test_adjustments_reach_the_print_file(client, project):
     grey = Image.open(io.BytesIO(files[names[0]])).getpixel((50, 50))
     assert max(grey) - min(grey) <= 2
     assert Image.open(io.BytesIO(files[names[1]])).getpixel((50, 50))[2] > 140
+
+
+def export(client, url):
+    client.post(f'{url}/export')
+    while (job := client.get(f'{url}/export').json())['state'] == 'running':
+        time.sleep(.05)
+    return job
+
+
+def pictures(project, page):
+    with sqlite3.connect(server.DATA / 'projects' / project['id'] / 'export.mcfx') as db:
+        data = db.execute("SELECT Data FROM Files WHERE Filename='data.mcf'").fetchone()[0]
+    root = etree.fromstring(data[:data.index(END_TAG) + len(END_TAG)])
+    holder = next(p for p in root.iter('page') if p.get(page[0]) == page[1])
+    size = [float(holder.find('bundlesize').get(k)) for k in ('width', 'height')]
+    boxes = [[float(a.find('position').get(k)) for k in ('left', 'top', 'width', 'height')]
+             for a in holder.findall('area') if a.get('areatype') == 'imagearea']
+    return size, boxes
+
+
+def test_pictures_on_the_edge_run_on_past_it(client, project):
+    url, book = f'/api/projects/{project["id"]}', project['book']
+    w, h = book['width'], book['height']
+    project['spreads']['2'] = {
+        'background': {'left': '#ffeecc', 'images': {'right': {'asset': JPEG}}},
+        'items': [item('photo', asset=JPEG, x=w, y=0, w=w, h=h), item('shape', x=0, y=50),
+                  item('photo', asset=JPEG, x=30, y=40), item('shape', x=0, y=50, radius=3),
+                  item('shape', x=0, y=50, r=10)]}
+    project['spreads']['cover']['background'] = {'left': '#112233'}
+    client.put(url, json=project).raise_for_status()
+    assert export(client, url)['state'] == 'ready'
+    w, h = 10 * w, 10 * h
+    size, boxes = pictures(project, ('pagenr', '2'))
+    assert boxes == [[-30, -30, w + 30, h + 60], [w, -30, w + 30, h + 60],
+                     [w, -30, w + 30, h + 60], [-30, 500, 930, 600], [300, 400, 900, 600],
+                     [0, 500, 900, 600], [0, 500, 900, 600]]
+    (w, h), boxes = pictures(project, ('type', 'fullcover'))
+    assert boxes == [[-100, -100, w + 200, h + 200]]
+
+
+@pytest.mark.parametrize('change', [None, {'exposure': 20}])
+def test_a_damaged_photo_does_not_stop_the_export(client, project, change):
+    url = f'/api/projects/{project["id"]}'
+    project['photos'] = [{'id': CUT, 'name': 'beach.jpg'}]
+    project['adjust'] = change
+    project['spreads']['2']['items'] = [item('photo', asset=CUT), item('photo', asset=JPEG)]
+    client.put(url, json=project).raise_for_status()
+    job = export(client, url)
+    assert job['state'] == 'ready' and len(pictures(project, ('pagenr', '2'))[1]) == 2
+    assert any('beach.jpg' in w and 'fullsize' in w for w in job['warnings'])
+
+
+def test_next_export_only_makes_what_changed(client, project, monkeypatch):
+    url = f'/api/projects/{project["id"]}'
+    photos = [item('photo', asset=JPEG), item('photo', asset=JPEG, adjust={'contrast': 9})]
+    project['spreads']['2']['items'] = photos
+    client.put(url, json=project).raise_for_status()
+
+    def downloads():
+        asked.clear()
+        assert export(client, url)['state'] == 'ready'
+        return sum(path.endswith('/original') for path in asked)
+    assert [downloads(), downloads()] == [1, 0]
+    photos[1]['adjust'] = {'contrast': 10}
+    client.put(url, json={**project, 'rev': 2}).raise_for_status()
+    assert [downloads(), downloads()] == [1, 0]
+    folder = server.DATA / 'projects' / project['id']
+    assert len(list((folder / 'prints').iterdir())) == 2 and not list(folder.glob('work-*'))
+    monkeypatch.setattr(server, '_facts', lambda asset: {'version': 'edited'})
+    assert downloads() == 1
+
+
+def test_finished_export_survives_a_restart(client, project, monkeypatch):
+    url = f'/api/projects/{project["id"]}'
+    assert client.get(f'{url}/export').json() == {'state': 'none'}
+    export(client, url)
+    monkeypatch.setattr(server, 'jobs', {})
+    assert client.get(f'{url}/export').json()['state'] == 'ready'
+    assert client.get(f'{url}/export.mcfx').status_code == 200
+
+
+def test_full_disk_is_reported_as_such(client, project, monkeypatch):
+    url = f'/api/projects/{project["id"]}'
+    project['spreads']['2']['items'] = [item('photo', asset=JPEG)]
+    client.put(url, json=project).raise_for_status()
+
+    def full(*_):
+        raise OSError(errno.ENOSPC, 'No space left on device')
+    monkeypatch.setattr(server.exporter, 'finish', full)
+    job = export(client, url)
+    assert job['state'] == 'failed' and 'disk' in job['error'] and not job['warnings']
+
+
+def test_saving_from_two_windows(client, project):
+    url = f'/api/projects/{project["id"]}'
+    assert client.put(url, json={**project, 'by': 'a'}).json() == {'rev': 2}
+    # The answer got lost, so window a sends it again; window b is too late.
+    assert client.put(url, json={**project, 'by': 'a'}).json() == {'rev': 3}
+    mine = {**project, 'by': 'b', 'name': 'Mine'}
+    assert client.put(url, json=mine).status_code == 409
+    made = client.post(f'{url}/copy', json=mine).json()['id']
+    assert client.get(f'/api/projects/{made}').json()['name'] == 'Mine (copy)'
+    assert client.get(url).json()['name'] == project['name']
 
 
 def test_rejects_wild_adjustments(client, project):

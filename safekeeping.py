@@ -52,7 +52,7 @@ def discard(folder, trash):
     trash.mkdir(exist_ok=True)
     for path in [folder / 'prints', *folder.glob('work-*')]:
         shutil.rmtree(path, ignore_errors=True)
-    for path in [*folder.glob('export.*'), *folder.glob('share.json')]:  # the link stops working
+    for path in [*folder.glob('export*'), *folder.glob('share.json')]:  # the link stops working
         path.unlink()
     write(folder / 'project.json', {**read(folder / 'project.json'), 'deleted': time.time()})
     folder.rename(trash / folder.name)

@@ -1,4 +1,4 @@
-"""Album maker for Noodle Gallery / Immich: design freely, export a Pixum .mcfx."""
+"""Album maker for Noodle Gallery / Immich: design freely, export a Pixum .mcfx, a PDF or JPEGs."""
 import asyncio
 import base64
 import errno
@@ -30,8 +30,10 @@ from starlette.background import BackgroundTask
 import adjust
 import artwork
 import exporter
+import pdf_writer
 import resize
 import safekeeping
+import shops
 from mcfx_writer import Album
 
 URL = os.environ.get('NOODLE_URL', '').rstrip('/')
@@ -45,7 +47,8 @@ noodle = httpx.AsyncClient(base_url=f'{URL}/api', headers={'x-api-key': KEY}, ti
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 jobs = {}
 # What the shared page needs, besides its own addresses. There is nothing private in these.
-PUBLIC = re.compile(r'/(?:style\.css|view\.js|draw\.js|adjust\.js|fonts/[\w-]+\.woff2)')
+PUBLIC = re.compile(r'/(?:style\.css|view\.js|draw\.js|adjust\.js|'
+                    r'fonts/[\w-]+\.woff2|fonts/print/[\w-]+\.ttf)')
 
 Color = Annotated[str, Field(pattern=r'^#[0-9a-fA-F]{6}$')]
 Place = Annotated[float, Field(ge=-2000, le=2000, allow_inf_nan=False)]
@@ -156,6 +159,25 @@ class Layout(BaseModel):
     items: list[Item] = Field(min_length=1, max_length=100)
 
 
+Millimetres = Annotated[float, Field(ge=50, le=1500, allow_inf_nan=False)]
+Bleed = Annotated[float, Field(ge=0, le=30, allow_inf_nan=False)]
+
+
+class Print(BaseModel):
+    """Who prints the book, and in what sizes; shops.py explains the choices."""
+    shop: Literal[tuple(shops.SHOPS)]
+    format: Literal['pdf', 'jpg']
+    layout: Literal['single', 'double']
+    cover: Literal['ends', 'apart', 'none']
+    inner: bool
+    width: Millimetres
+    height: Millimetres
+    bleed: Bleed
+    coverWidth: Millimetres
+    coverHeight: Millimetres
+    coverBleed: Bleed
+
+
 PageKey = Annotated[str, Field(pattern=r'^(cover|\d{1,3})$')]
 
 
@@ -195,6 +217,7 @@ class Design(BaseModel):
     adjust: Adjust | None = None  # for every photo in the book
     guides: Guides | None = None
     styles: list[TextStyle] | None = Field(None, max_length=50)
+    print: Print | None = None  # None for Pixum
     spreads: dict[PageKey, Spread]
 
 
@@ -670,7 +693,8 @@ Source = Literal['commons', 'openverse']
 
 @app.get('/api/settings')
 def settings():
-    return {'openverse': bool(artwork.OPENVERSE_ID and artwork.OPENVERSE_SECRET)}
+    return {'openverse': bool(artwork.OPENVERSE_ID and artwork.OPENVERSE_SECRET),
+            'shops': shops.SHOPS}
 
 
 @app.get('/api/artwork')
@@ -800,7 +824,7 @@ def seen(folder: Shared):
     used = pictures(data)
     for spread in data['spreads'].values():
         spread['background'].setdefault('images', {})
-    return {**{k: data.get(k) for k in ('name', 'rev', 'book', 'adjust', 'spreads')},
+    return {**{k: data.get(k) for k in ('name', 'rev', 'book', 'adjust', 'print', 'spreads')},
             'photos': [{k: p.get(k) for k in ('id', 'w', 'h')} for p in data['photos']
                        if p['id'] in used],
             'art': [{k: a[k] for k in ('id', 'w', 'h')}
@@ -868,6 +892,9 @@ async def light(project: uuid.UUID):
             if (hit := lost.get((use['asset'], name)))]
 
 
+ENDINGS = '.mcfx', '.pdf', '-cover.pdf', '.zip'  # of the files an export can make
+
+
 async def prepare(asset, changes, work, prints, pool):
     """Make the pictures of one photo, or reuse those of an earlier export.
 
@@ -914,6 +941,18 @@ def clean(folder):
         path.unlink(missing_ok=True)
 
 
+def write(folder, data, files, work, art):
+    """Write the finished pages; return the warnings and the endings of the files made."""
+    if not data.get('print'):
+        album = Album(folder / 'template.mcfx')
+        return exporter.build(album, data, files, work, work / 'export.mcfx', art), ['.mcfx']
+    sheets = pdf_writer.Sheets(data, work, exporter.workers())
+    warnings = exporter.build(sheets, data, files, work, work / 'export', art, sheets.bleeds)
+    if data['larger']:  # the editor judged the photos at the smaller size of the album
+        warnings = [{**w, 'known': w['known'] and 'dpi' not in w['text']} for w in warnings]
+    return [{'text': note} for note in sheets.notes] + warnings, sheets.files
+
+
 def problem(error):
     while isinstance(error, ExceptionGroup):
         error = error.exceptions[0]
@@ -928,6 +967,8 @@ async def run_export(job, folder):
     try:
         data = load(folder)
         art = {r['id']: r for r in artwork.listing(folder / 'art')}
+        if data.get('print'):
+            data = pdf_writer.fitted(data, art)
         wanted = exporter.wanted(data, art)
         art = {key: art[key] for key in wanted if key in art}
         names = {p['id']: p['name'] for p in data['photos']}
@@ -956,14 +997,20 @@ async def run_export(job, folder):
         async with asyncio.TaskGroup() as group:
             for asset, changes in wanted.items():
                 group.create_task(one(asset, changes))
-        job['warnings'] += await asyncio.to_thread(
-            exporter.build, folder / 'template.mcfx', data, files, work, work / 'export.mcfx', art)
-        (work / 'export.mcfx').replace(folder / 'export.mcfx')
+        warnings, made = await asyncio.to_thread(write, folder, data, files, work, art)
+        job['warnings'] += warnings
+        for ending in ENDINGS:
+            if ending in made:
+                (work / f'export{ending}').replace(folder / f'export{ending}')
+            else:
+                (folder / f'export{ending}').unlink(missing_ok=True)
+        job['files'] = made
         used = set(files.values())
         for path in prints.iterdir():
             if path not in used:
                 path.unlink()
-        (folder / 'export.json').write_text(json.dumps({'warnings': job['warnings']}), 'utf-8')
+        (folder / 'export.json').write_text(json.dumps(
+            {'warnings': job['warnings'], 'files': made, 'shop': job['shop']}), 'utf-8')
         job['state'] = 'ready'
     except Exception as error:
         job.update(state='failed', error=problem(error))
@@ -976,18 +1023,24 @@ async def run_export(job, folder):
 def status(project, folder):
     """The running or last export; a finished one is remembered across restarts."""
     job = jobs.get(project)
-    if not job and (folder / 'export.json').exists() and (folder / 'export.mcfx').exists():
-        job = {'state': 'ready', 'done': 0, 'total': 0,
+    if not job and (folder / 'export.json').exists():
+        job = {'state': 'ready', 'done': 0, 'total': 0, 'files': ['.mcfx'], 'shop': None,
                **json.loads((folder / 'export.json').read_text('utf-8'))}
+        if not all((folder / f'export{ending}').exists() for ending in job['files']):
+            job = None
     return job or {'state': 'none'}
 
 
 @app.post('/api/projects/{project}/export')
 async def export(project: uuid.UUID):
     folder = folder_of(project)
-    job = jobs.get(project)
+    job, shop = jobs.get(project), (load(folder).get('print') or {}).get('shop')
+    if job and job['state'] == 'running' and job['shop'] != shop:
+        raise HTTPException(409, 'The export for another shop is not finished yet. '
+                                 'Try again in a moment')
     if not job or job['state'] != 'running':
-        job = jobs[project] = {'state': 'running', 'done': 0, 'total': 0, 'warnings': []}
+        job = jobs[project] = {'state': 'running', 'done': 0, 'total': 0, 'warnings': [],
+                               'shop': shop}
         job['task'] = asyncio.create_task(run_export(job, folder))
     return {}
 
@@ -997,13 +1050,14 @@ def export_status(project: uuid.UUID):
     return {k: v for k, v in status(project, folder_of(project)).items() if k != 'task'}
 
 
-@app.get('/api/projects/{project}/export.mcfx')
-def download(project: uuid.UUID):
+@app.get('/api/projects/{project}/export{ending}')
+def download(project: uuid.UUID, ending: Literal[ENDINGS]):
     folder = folder_of(project)
-    if status(project, folder)['state'] != 'ready':
+    job = status(project, folder)
+    if job['state'] != 'ready' or ending not in job['files']:
         raise HTTPException(404, 'Export the album first')
     name = re.sub(r'[^\w .-]+', '_', load(folder)['name']).strip('. ') or 'album'
-    return FileResponse(folder / 'export.mcfx', filename=f'{name}.mcfx',
+    return FileResponse(folder / f'export{ending}', filename=f'{name}{ending}',
                         media_type='application/octet-stream')
 
 

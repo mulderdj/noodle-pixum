@@ -10,6 +10,12 @@ export const el = (tag, props = {}, ...kids) => {
   return node;
 };
 
+/* The free fonts that stand in for these when an album is not for Pixum: a PDF holds its fonts.
+   pdf_writer.py has the same list. */
+export const PRINTED = {
+  Arial: 'Liberation Sans', Calibri: 'Carlito', Cambria: 'Caladea', 'Comic Sans MS': 'Comic Relief', 'Courier New': 'Liberation Mono',
+  Georgia: 'Gelasio', Tahoma: 'DejaVu Sans Condensed', 'Times New Roman': 'Liberation Serif', 'Trebuchet MS': 'Fira Sans', Verdana: 'DejaVu Sans' };
+
 /* `album` and `page` return what is open now, `source` gives the address of a picture, and
    `resized` is called when a picture turns out to have another shape than was known. */
 export function artist({ album, page = () => '0', source, resized }) {
@@ -38,7 +44,11 @@ export function artist({ album, page = () => '0', source, resized }) {
   const cover = (i) => { const a = aspect(i.asset), w = Math.max(i.w, i.h * a) * i.zoom; return { w, h: w / a }; };
 
   /* What lies on the edge of the sheet runs on past it, because the printer cuts there. exporter.py does the same. */
-  const bleed = (k) => (k === 'cover' ? 10 : 3);
+  const bleed = (k) => {
+    const print = album().print;
+    if (print) return k === 'cover' && print.cover === 'apart' ? print.coverBleed : print.bleed;
+    return k === 'cover' ? 10 : 3;
+  };
   function bled(i, k = page()) {
     if (i.type === 'text' || i.r % 360 || i.radius) return i;
     const size = sheetSize(k), by = bleed(k);
@@ -55,7 +65,7 @@ export function artist({ album, page = () => '0', source, resized }) {
     node.dataset.id = i.id;
     if (i.type === 'text') {
       node.append(el('div', { className: 'text', textContent: i.text, style: {
-        fontFamily: `"${i.font}", sans-serif`, fontSize: `${i.size * 25.4 / 72 * s}px`, color: i.color, textAlign: i.align,
+        fontFamily: `"${album().print ? PRINTED[i.font] || 'Liberation Sans' : i.font}", sans-serif`, fontSize: `${i.size * 25.4 / 72 * s}px`, color: i.color, textAlign: i.align,
         fontWeight: i.bold ? 700 : 400, fontStyle: i.italic ? 'italic' : 'normal',
         justifyContent: { top: 'flex-start', middle: 'center', bottom: 'flex-end' }[i.valign] } }));
       return node;

@@ -1,5 +1,5 @@
 import { SLIDERS, combine, tidy } from './adjust.js';
-import { artist, el } from './draw.js';
+import { PRINTED, artist, el } from './draw.js';
 import { GAP, MARGIN, arrangements, chapters, divide, focus, share } from './layouts.js';
 
 const $ = (id) => document.getElementById(id);
@@ -9,7 +9,7 @@ const uid = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b
 const clone = (v) => JSON.parse(JSON.stringify(v));
 
 const me = uid();
-let project, key = '0', selected = new Set(), cropping = null, clipboard = [];
+let project, shops = {}, key = '0', selected = new Set(), cropping = null, clipboard = [];
 const { sheetSize, hasSide, area, order, label, artwork, info, aspect, cover, bleed, bled, backdrop, drawItem, drawSheet, pageOf } = artist({
   album: () => project, page: () => key, source: (asset, size) => source(asset, size),
   resized: () => { snapshot = state(); touch(); draw(); },
@@ -97,7 +97,8 @@ $('create').onsubmit = guarded(async (event) => {
   } finally { button.disabled = false; }
 });
 const open = guarded(async (id) => {
-  project = await api(`projects/${id}`);
+  const [found, settings] = await Promise.all([api(`projects/${id}`), api('settings')]);
+  project = found; shops = settings.shops;
   key = '0'; selected.clear(); cropping = null; past = []; future = []; dirty = false;
   // Wait a moment for Noodle's latest versions, so that pictures are not loaded twice.
   await Promise.race([checkPhotos(), new Promise((done) => setTimeout(done, 1500))]);
@@ -117,7 +118,7 @@ const open = guarded(async (id) => {
 $('back').onclick = guarded(async () => { await flush(); showHome(); });
 
 /* ---------- State, undo, autosave ---------- */
-const state = () => JSON.stringify({ name: project.name, photos: project.photos, spreads: project.spreads, adjust: project.adjust || null, guides: project.guides, styles: project.styles });
+const state = () => JSON.stringify({ name: project.name, photos: project.photos, spreads: project.spreads, adjust: project.adjust || null, guides: project.guides, styles: project.styles, print: project.print || null });
 const spread = () => project.spreads[key];
 const items = () => spread().items;
 const chosen = () => items().filter((i) => selected.has(i.id));
@@ -316,7 +317,7 @@ function draw() {
   sheet = drawSheet(key, scale, 'preview');
   sheet.append(el('div', { className: 'fold', style: { left: '50%' } }));
   sheet.append(el('div', { className: 'trim', style: { boxShadow: `0 0 0 ${bleed(key) * scale}px var(--cut)` } }));
-  const m = 5 * scale;
+  const m = safe() * scale;
   for (const side of ['left', 'right']) {
     if (hasSide(key, side)) sheet.append(el('div', { className: 'safe', style: {
       left: side === 'left' ? `${m}px` : `calc(50% + ${m}px)`, width: `calc(50% - ${2 * m}px)`, top: `${m}px`, bottom: `${m}px` } }));
@@ -826,6 +827,8 @@ $('all-pages').onclick = () => { $('overview').showModal(); drawOverview(); $('o
 $('overview-close').onclick = () => $('overview').close();
 
 /* ---------- Side panel ---------- */
+/* Nothing important closer to the edge than this, in mm. */
+const safe = () => shops[project.print?.shop]?.safe ?? 5;
 const STYLED = ['font', 'size', 'color', 'bold', 'italic', 'align'];
 const STYLES = [
   { id: 'title', name: 'Title', font: 'Georgia', size: 32, color: '#202124', bold: true, italic: false, align: 'center' },
@@ -1393,7 +1396,9 @@ function problems(light = []) {
         const b = bounds(i), name = `the text “${i.text.trim().slice(0, 30)}”`;
         if (i.text === 'Your text' || i.text === 'Caption') add(`${name} is still the example`, i.id);
         if (overflows(i)) add(`${name} does not fit in its box`, i.id);
-        if (b.x < 4.9 || b.y < 4.9 || b.r > size.w - 4.9 || b.b > size.h - 4.9) add(`${name} is too close to the edge`, i.id);
+        const edge = safe() - 0.1;
+        if (project.print && !PRINTED[i.font]) add(`${name} is in ${i.font}, which cannot go into the file, so it prints in Liberation Sans`, i.id);
+        if (b.x < edge || b.y < edge || b.r > size.w - edge || b.b > size.h - edge) add(`${name} is too close to the edge`, i.id);
         else if (b.x < size.w / 2 - 0.1 && b.r > size.w / 2 + 0.1) add(`${name} runs across the ${k === 'cover' ? 'spine' : 'fold'}`, i.id);
       }
     }
@@ -1423,34 +1428,99 @@ function visit({ page, item, asset }) {
   selected = new Set(items().filter((i) => (item ? i.id === item : asset && i.asset === asset)).map((i) => i.id));
   drawAll();
 }
-const showProblems = (list) => $('warnings').replaceChildren(...list.map((w) => el('li', {}, typeof w === 'string' ? w : el('button', { className: 'link', textContent: w.text, title: 'Show it on the page', onclick: () => visit(w) }))));
-$('export').onclick = guarded(async () => {
+const showProblems = (list) => $('warnings').replaceChildren(...list.map((w) => el('li', {}, !w.page && !w.asset ? w.text : el('button', { className: 'link', textContent: w.text, title: 'Show it on the page', onclick: () => visit(w) }))));
+/* Who prints it, in which sizes. `project.print` is null for Pixum; shops.py has the presets. */
+const ASKED = ['format', 'layout', 'cover', 'inner', 'width', 'height', 'bleed', 'coverWidth', 'coverHeight', 'coverBleed'];
+const spine = () => clamp(project.book.coverWidth - 2 * project.book.width, 0, 60);
+function choosePrint(shop) {
+  if (!shops[shop]) { project.print = null; return; }
+  const preset = shops[shop], { width, height } = project.book, shape = Math.log(width / height);
+  const far = ([w, h]) => Math.abs(Math.log(w / h) - shape) * 10 + Math.abs(Math.log(w / width));
+  const [w, h] = [...preset.sizes].sort((a, b) => far(a) - far(b))[0] || [width, height];
+  project.print = { shop, ...Object.fromEntries(ASKED.filter((n) => n in preset).map((n) => [n, preset[n]])) };
+  setSize(w, h);
+}
+function setSize(w, h) { Object.assign(project.print, { width: w, height: h, coverWidth: round(2 * w + spine()), coverHeight: h }); }
+function drawSizes() {
+  const now = project.print, preset = shops[now?.shop], number = (v) => round(v).toLocaleString('en');
+  const set = (change) => { change(); commit(); askExport(); };
+  const pick = (text, value, options, change) => {
+    const select = el('select', { onchange: () => set(() => change(select.value)) }, ...options.map(([v, t]) => el('option', { value: v, textContent: t })));
+    select.value = value;
+    return el('label', {}, text, select);
+  };
+  const size = (text, name, min, max) => {
+    const input = el('input', { type: 'number', min, max, step: 'any', value: now[name] });
+    input.onchange = () => set(() => { if (Number.isFinite(input.valueAsNumber)) now[name] = clamp(round(input.valueAsNumber), min, max); });
+    return el('label', {}, text, input);
+  };
+  const wide = (node) => { node.classList.add('wide'); return node; };
+  const parts = [wide(pick('Order from', now?.shop || 'pixum', [['pixum', 'Pixum (.mcfx for Fotowelt)'], ...Object.entries(shops).map(([k, s]) => [k, `${s.name} (${s.format.toUpperCase()})`])], choosePrint))];
+  if (now) {
+    const { book } = project, at = preset.sizes.findIndex(([w, h]) => w === now.width && h === now.height);
+    if (preset.sizes.length) {
+      parts.push(wide(pick('Book size', at, [...preset.sizes.map(([w, h], n) => [n, `${w / 10} × ${h / 10} cm`]), ...(at < 0 ? [[-1, 'Other size']] : [])],
+        (n) => { if (preset.sizes[n]) setSize(...preset.sizes[n]); })));
+    }
+    if (now.shop === 'own') {
+      parts.push(pick('File', now.format, [['pdf', 'PDF'], ['jpg', 'One JPG per page']], (v) => { now.format = v; }),
+        pick('Each page of the file is', now.layout, [['single', 'One page'], ['double', 'Two facing pages']], (v) => { now.layout = v; }),
+        pick('Cover', now.cover, [['apart', 'Separate, with the spine'], ['ends', 'First and last page'], ['none', 'Leave out']], (v) => { now.cover = v; }),
+        pick('Bleed at the fold', now.inner ? 'yes' : 'no', [['yes', 'Yes'], ['no', 'No']], (v) => { now.inner = v === 'yes'; }));
+    }
+    parts.push(size('Page width, mm', 'width', 50, 1500), size('Page height, mm', 'height', 50, 1500), wide(size('Bleed around pages, mm', 'bleed', 0, 30)));
+    if (now.cover === 'apart') {
+      parts.push(size('Cover width with spine, mm', 'coverWidth', 50, 1500), size('Cover height, mm', 'coverHeight', 50, 1500), wide(size('Bleed around the cover, mm', 'coverBleed', 0, 30)));
+    }
+    const double = now.layout === 'double', total = (w, h) => `${number(w)} × ${number(h)} mm`;
+    let text = `With bleed, each page of the file is ${total((double ? 2 : 1) * now.width + (double || now.inner ? 2 : 1) * now.bleed, now.height + 2 * now.bleed)}`;
+    if (now.cover === 'apart') text += ` and the cover ${total(now.coverWidth + 2 * now.coverBleed, now.coverHeight + 2 * now.coverBleed)}`;
+    parts.push(wide(el('p', { textContent: `${preset.ask} ${text}.` })));
+    if (Math.abs(book.width / book.height / (now.width / now.height) - 1) > 0.02) {
+      parts.push(wide(el('p', {}, el('strong', { textContent: `The pages of this album have another shape (${total(book.width, book.height)}), so photos are cropped differently than you see here. Check every page of the file.` }))));
+    }
+  }
+  $('sizes').replaceChildren(...parts);
+}
+/* Fonts load when they are first used, and a text has no right size before that. */
+const loadFonts = () => Promise.all(!project.print ? [] : order().flatMap((k) => project.spreads[k].items.filter((i) => i.type === 'text')
+  .map((i) => document.fonts.load(`${i.italic ? 'italic' : 'normal'} ${i.bold ? 700 : 400} 12px "${PRINTED[i.font] || 'Liberation Sans'}"`).catch(() => {}))));
+const askExport = guarded(async () => {
   const mine = project;
-  await flush();
-  toast('Checking the album…');
-  const [light] = await Promise.all([api(`projects/${project.id}/light`).catch(() => []), knowPhotos()]);
-  $('toast').hidden = true;
-  if (mine !== project || $('editor').hidden) return;
-  const found = problems(light);
-  if (!found.length) return runExport();
-  $('exporting-product').textContent = project.product ? `Product: ${project.product}` : '';
-  $('progress').textContent = `${found.length} thing${found.length > 1 ? 's' : ''} to check first. Click one to go to it.`;
-  showProblems(found);
-  $('download').hidden = true;
+  drawSizes();
+  $('exporting-product').textContent = !project.print && project.product ? `Product: ${project.product}` : '';
+  $('progress').textContent = 'Checking the album…';
+  $('warnings').replaceChildren();
+  $('downloads').replaceChildren();
+  $('sizes').disabled = false;
   $('go').hidden = false;
   if (!$('exporting').open) $('exporting').showModal();
+  const turn = exportTurn += 1;
+  await flush();
+  const [light] = await Promise.all([api(`projects/${project.id}/light`).catch(() => []), knowPhotos(), loadFonts()]);
+  if (mine !== project || turn !== exportTurn || !$('exporting').open) return;
+  const found = problems(light);
+  $('progress').textContent = found.length ? `${found.length} thing${found.length > 1 ? 's' : ''} to check first. Click one to go to it.` : 'The check found no problems.';
+  showProblems(found);
 });
+let exportTurn = 0;
+$('export').onclick = () => askExport();
 $('go').onclick = () => runExport();
+const READY = {
+  pixum: 'Ready. Open the file in Pixum Fotowelt, check every page, and order there.',
+  pdf: 'Ready. Look through the file, upload it, and check every page in the preview of the shop before you order.',
+  jpg: 'Ready. Unpack the file and place each picture on its page on the site of the shop.' };
+const FILES = { '.mcfx': 'Download .mcfx', '.pdf': 'Download PDF', '-cover.pdf': 'Download cover PDF', '.zip': 'Download JPGs' };
 const runExport = guarded(async () => {
+  const path = `projects/${project.id}/export`, goal = project.print;
+  exportTurn += 1;
   $('go').hidden = true;
-  const path = `projects/${project.id}/export`;
-  await api(path, { method: 'POST' });
+  $('sizes').disabled = true;
   $('warnings').replaceChildren();
-  $('download').hidden = true;
-  $('exporting-product').textContent = project.product ? `Product: ${project.product}` : '';
   $('progress').textContent = 'Starting…';
-  if (!$('exporting').open) $('exporting').showModal();
   try {
+    await flush();
+    await api(path, { method: 'POST' });
     while ($('exporting').open) {
       const job = await api(path).catch((e) => { if (e.status) throw e; return null; });
       if (!job) $('progress').textContent = 'No connection, trying again…';
@@ -1459,15 +1529,15 @@ const runExport = guarded(async () => {
       if (job.state === 'running') $('progress').textContent = job.total && job.done === job.total ? 'Writing the file…' : `Preparing photos: ${job.done} of ${job.total}`;
       else {
         if (job.state !== 'ready') throw new Error(job.error || 'The export stopped');
-        $('progress').textContent = 'Ready. Open the file in Pixum Fotowelt, check every page, and order there.';
+        $('progress').textContent = READY[goal?.format || 'pixum'];
         showProblems(job.warnings.filter((w) => !w.known));
-        $('download').href = `api/${path}.mcfx`;
-        $('download').hidden = false;
+        $('downloads').replaceChildren(...job.files.map((f) => el('a', { className: 'primary button', href: `api/${path}${f}`, textContent: FILES[f] })));
+        $('sizes').disabled = false;
         return;
       }
       await new Promise((done) => setTimeout(done, 700));
     }
-  } catch (error) { $('progress').textContent = error.message; }
+  } catch (error) { $('progress').textContent = error.message; $('go').hidden = $('sizes').disabled = false; }
 });
 
 showHome();

@@ -1,0 +1,185 @@
+"""The pages drawn for other shops. No .mcfx template is needed."""
+import io
+import re
+import zipfile
+
+import pytest
+from PIL import Image, ImageCms
+
+import exporter
+import pdf_writer
+from shops import SHOPS
+
+BOOK = {'pages': 26, 'width': 280, 'height': 210, 'coverWidth': 570, 'coverHeight': 214}
+
+
+def item(kind, **values):
+    return {'id': 'i', 'type': kind, 'x': 10, 'y': 10, 'w': 90, 'h': 60, 'r': 0, 'asset': None,
+            'fx': .5, 'fy': .5, 'zoom': 1, 'borderWidth': 0, 'borderColor': '#ffffff',
+            'radius': 0, 'opacity': 1, 'shadow': False, 'text': '', 'font': 'Arial', 'size': 14,
+            'color': '#000000', 'align': 'left', 'valign': 'top', 'bold': False, 'italic': False,
+            **values}
+
+
+def album(shop, **values):
+    spreads = {key: {'background': {'left': None, 'right': None, 'images': {}}, 'items': []}
+               for key in ['cover', *map(str, range(0, BOOK['pages'] + 1, 2))]}
+    goal = {'shop': shop, **{k: v for k, v in SHOPS[shop].items() if k in (
+        'format', 'layout', 'cover', 'inner', 'bleed', 'coverBleed')},
+        'width': 280, 'height': 210, 'coverWidth': 570, 'coverHeight': 210, **values}
+    return {'book': BOOK, 'print': goal, 'spreads': spreads}
+
+
+def make(data, folder, **files):
+    data = pdf_writer.fitted(data)
+    sheets = pdf_writer.Sheets(data, folder, 2)
+    prints = {(name, exporter.PLAIN): path for name, path in files.items()}
+    warnings = exporter.build(sheets, data, prints, folder, folder / 'export', (), sheets.bleeds)
+    return sheets, warnings
+
+
+def photo(path, size=(600, 400), color='navy', **options):
+    Image.new('RGB', size, color).save(path, **options)
+    return path
+
+
+def sizes(path):
+    """The pages of a PDF, in mm."""
+    boxes = re.findall(rb'/MediaBox \[ 0 0 ([\d.]+) ([\d.]+) \]', path.read_bytes())
+    return [tuple(round(float(v) / pdf_writer.MM, 1) for v in box) for box in boxes]
+
+
+def pages(data, folder, **files):
+    """Every page as a picture."""
+    data['print']['format'] = 'jpg'
+    make(data, folder, **files)
+    with zipfile.ZipFile(folder / 'export.zip') as made:
+        return {n[:-4]: Image.open(io.BytesIO(made.read(n))) for n in made.namelist()}
+
+
+@pytest.mark.parametrize('shop, count, size, cover', [
+    ('flexilivre', 28, (280, 210), None),
+    ('saal', 14, (566, 216), (576, 216)),
+    ('whitewall', 28, (283, 216), (590, 230)),
+    ('blurb', 26, (283.2, 216.4), (576.4, 216.4)),
+    ('own', 26, (286, 216), (576, 216))])
+def test_pages_are_what_the_shop_wants(tmp_path, shop, count, size, cover):
+    sheets, _ = make(album(shop), tmp_path)
+    assert sizes(tmp_path / 'export.pdf') == [size] * count
+    assert sheets.files == (['.pdf', '-cover.pdf'] if cover else ['.pdf'])
+    if cover:
+        assert sizes(tmp_path / 'export-cover.pdf') == [cover]
+    assert any('2 white pages' in n for n in sheets.notes) == (shop == 'whitewall')
+
+
+def test_photos_go_in_untouched(tmp_path):
+    data = album('flexilivre')
+    data['spreads']['2']['items'] = [
+        item('photo', asset='a'), item('photo', asset='a', r=20, radius=5, x=150),
+        item('photo', asset='b', opacity=.5, shadow=True, borderWidth=2, y=100)]
+    a, b = photo(tmp_path / 'a.jpg'), photo(tmp_path / 'b.jpg', color='red')
+    make(data, tmp_path, a=a, b=b)
+    made = (tmp_path / 'export.pdf').read_bytes()
+    for path in (a, b):
+        assert made.count(path.read_bytes()) == 1
+
+
+def test_other_colour_profiles_and_sideways_photos_are_redrawn(tmp_path):
+    wide = ImageCms.ImageCmsProfile(ImageCms.createProfile('LAB')).tobytes()
+    srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
+    usual = photo(tmp_path / 'usual.jpg', icc_profile=srgb)
+    assert pdf_writer._usable(usual, tmp_path, 1) == usual
+    assert pdf_writer._usable(photo(tmp_path / 'w.jpg', icc_profile=wide), tmp_path, 1) \
+        != tmp_path / 'w.jpg'
+    exif = Image.Exif()
+    exif[274] = 6
+    with Image.open(pdf_writer._usable(photo(tmp_path / 'e.jpg', exif=exif), tmp_path, 1)) as up:
+        assert up.size == (400, 600)
+    with Image.open(pdf_writer._usable(usual, tmp_path, .5)) as small:
+        assert small.size == (300, 200)
+
+
+def test_every_page_shows_its_own_half(tmp_path):
+    data = album('photobox')
+    data['spreads']['2'] = {'background': {'left': '#ff0000', 'right': '#0000ff', 'images': {}},
+                            'items': [item('shape', color='#00ff00', x=270, w=20)]}
+    data['spreads']['cover']['items'] = [item('shape', color='#123456', x=300, w=260)]
+    made = pages(data, tmp_path)
+    assert len(made) == 28 and list(made)[0] == 'cover-front' and list(made)[-1] == 'cover-back'
+    left, right = made['002'], made['003']
+    assert left.size == (3307, 2480)
+    dots = 300 / 25.4
+
+    def near(image, x, y, color):
+        found = image.getpixel((round(x * dots), round(y * dots)))
+        assert all(abs(a - b) < 6 for a, b in zip(found, color)), found
+    near(left, 100, 150, (255, 0, 0))
+    near(left, 275, 40, (0, 255, 0))
+    near(right, 5, 40, (0, 255, 0))
+    near(right, 100, 150, (0, 0, 255))
+    near(made['cover-front'], 140, 40, (0x12, 0x34, 0x56))
+    near(made['cover-back'], 140, 40, (255, 255, 255))
+
+
+def test_border_shadow_and_opacity(tmp_path):
+    data = album('photobox')
+    data['spreads']['2']['items'] = [
+        item('photo', asset='a', borderWidth=3, borderColor='#00ff00', shadow=True, opacity=.5)]
+    page = pages(data, tmp_path, a=photo(tmp_path / 'a.jpg', color='black'))['002']
+
+    def at(x, y):
+        return page.getpixel((round(x * 300 / 25.4), round(y * 300 / 25.4)))
+    assert all(abs(v - 128) < 4 for v in at(50, 40))  # nothing of the shadow shines through
+    red, green, blue = at(8.5, 40)
+    assert green > 250 and abs(red - 128) < 4 and abs(blue - 128) < 4
+    assert max(at(5, 40)) > 250 > max(at(103.8, 40))  # the shadow falls to the right
+
+
+def test_text_wraps_and_is_placed(tmp_path):
+    data = album('photobox')
+    data['spreads']['2']['items'] = [
+        item('text', text='word ' * 40, x=10, y=10, w=60, h=100),
+        item('text', text='Low\n', x=100, y=100, w=60, h=50, align='right', valign='bottom')]
+    page = pages(data, tmp_path)['002'].convert('L').point(lambda v: 255 * (v < 128))
+
+    def ink(*box):
+        return page.crop([round(v * 300 / 25.4) for v in box]).getbbox()
+    left, top, right, bottom = (v * 25.4 / 300 for v in ink(0, 0, 90, 120))
+    assert 9.8 < left < 11 and 10 < top < 13 and 55 < right <= 60 + 10
+    assert 20 < bottom < 70  # more than one line
+    left, top, right, bottom = (v * 25.4 / 300 for v in ink(90, 90, 200, 160))
+    assert 158 < left + (right - left) + 90 <= 160.1 and 146 < bottom + 90 < 150
+
+
+def test_warns_about_characters_and_keeps_fonts_inside(tmp_path):
+    data = album('flexilivre')
+    data['spreads']['2']['items'] = [item('text', text='Zomer', font=f) for f in pdf_writer.FONTS]
+    data['spreads']['4']['items'] = [item('text', text='\U0010fffd')]
+    _, warnings = make(data, tmp_path)
+    assert [w['page'] for w in warnings] == ['4']
+    made = (tmp_path / 'export.pdf').read_bytes()
+    for font in pdf_writer.FONTS.values():
+        assert font.replace(' ', '').encode() in made
+
+
+def test_a_large_file_gets_smaller_photos(tmp_path, monkeypatch):
+    monkeypatch.setitem(SHOPS['flexilivre'], 'limit', .5)
+    data = album('flexilivre')
+    data['spreads']['2']['items'] = [item('photo', asset='a')]
+    path = tmp_path / 'a.jpg'
+    Image.effect_noise((3000, 2000), 60).convert('RGB').save(path)
+    sheets, _ = make(data, tmp_path, a=path)
+    assert 'smaller' in sheets.notes[0]
+    assert (tmp_path / 'export.pdf').stat().st_size < path.stat().st_size / 2
+
+
+def test_editor_shows_the_fonts_that_are_printed():
+    folder = pdf_writer.Path(pdf_writer.__file__).parent / 'static'
+    listed = (folder / 'draw.js').read_text('utf-8').split('PRINTED = {')[1].split('}')[0]
+    pairs = re.findall(r"(?:'([^']+)'|(\w+)): '([^']+)'", listed)
+    assert {a or b: c for a, b, c in pairs} == pdf_writer.FONTS
+    css = (folder / 'style.css').read_text('utf-8')
+    for name in re.findall(r'fonts/print/[\w-]+\.ttf', css):
+        assert (folder / name).exists()
+    assert all(f"'{font}'" in css for font in pdf_writer.FONTS.values())
+

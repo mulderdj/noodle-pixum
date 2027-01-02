@@ -1,4 +1,4 @@
-"""Turn an editor project plus downloaded photos into an .mcfx file."""
+"""Turn an editor project plus downloaded photos into pages, as .mcfx, PDF or JPEG."""
 import hashlib
 import json
 import os
@@ -9,7 +9,6 @@ from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
 
 import adjust
-from mcfx_writer import Album
 
 register_heif_opener()
 Image.MAX_IMAGE_PIXELS = 300_000_000
@@ -157,8 +156,10 @@ def _bled(box, sheet, bleed):
     return left, top, right - left, bottom - top
 
 
-def build(template, project, prints, folder, output, artwork=()):
-    """`prints` maps (asset id, recipe) -> file; `artwork` holds the ids that are not photos.
+def build(album, project, prints, folder, output, artwork=(), bleeds=(PAGE_BLEED, COVER_BLEED)):
+    """Fill and save `album`, a mcfx_writer.Album or pdf_writer.Sheets.
+
+    `prints` maps (asset id, recipe) -> file; `artwork` holds the ids that are not photos.
 
     Returns a list of warnings.
     """
@@ -171,7 +172,6 @@ def build(template, project, prints, folder, output, artwork=()):
     def named(use):
         return f' “{names[use["asset"]]}”' if use['asset'] in names else ''
 
-    album = Album(template)
     warnings = []
 
     def warn(text, item=None, known=False):
@@ -183,7 +183,7 @@ def build(template, project, prints, folder, output, artwork=()):
         cover = key == 'cover'
         page = 'cover' if cover else f'spread:{key}'
         label = 'Cover' if cover else ('Page 1' if key == '0' else f'Pages {key}-{int(key) + 1}')
-        bleed = COVER_BLEED if cover else PAGE_BLEED
+        bleed = bleeds[cover]
         sheet = (cover_width, cover_height) if cover else (2 * page_width, page_height)
         z = 100
         halves = [('left', 0, cover_width, cover_height)] if cover else [
@@ -226,10 +226,13 @@ def build(template, project, prints, folder, output, artwork=()):
                 box = _bled(box, sheet, bleed)
             if item['type'] == 'text':
                 if item['text'].strip():
-                    album.add_text(page, item['text'], *box, font=item['font'],
-                                   size=item['size'], color=item['color'], align=item['align'],
-                                   valign=item['valign'], bold=item['bold'],
-                                   italic=item['italic'], rotation=rotation, z=order)
+                    if album.add_text(page, item['text'], *box, font=item['font'],
+                                      size=item['size'], color=item['color'],
+                                      align=item['align'], valign=item['valign'],
+                                      bold=item['bold'], italic=item['italic'],
+                                      rotation=rotation, z=order):
+                        warn(f'the text “{item["text"].strip()[:30]}” has characters that '
+                             'cannot be printed', item['id'])
             elif item['type'] == 'shape':
                 album.add_photo(page, swatch(folder, item['color'], *box[2:]),
                                 *box, rotation=rotation, z=order, **_look(item))

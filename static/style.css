@@ -3,6 +3,45 @@
 @font-face { font-family:'DM Sans Variable'; src:url(fonts/dm-sans-latin-wght-normal.woff2) format('woff2'); font-weight:100 1000; font-display:swap; unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02DC,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD }
 @font-face { font-family:'Bricolage Grotesque Variable'; src:url(fonts/bricolage-grotesque-latin-ext-wght-normal.woff2) format('woff2'); font-weight:200 800; font-display:swap; unicode-range:U+0100-02BA,U+1E00-1E9F,U+1EF2-1EFF }
 @font-face { font-family:'Bricolage Grotesque Variable'; src:url(fonts/bricolage-grotesque-latin-wght-normal.woff2) format('woff2'); font-weight:200 800; font-display:swap; unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+2000-206F,U+20AC }
+/* The fonts that pdf_writer.py prints with. Loaded only for albums that use them. */
+@font-face { font-family:'Liberation Sans'; src:url(fonts/print/LiberationSans-Regular.ttf); font-weight:400; font-style:normal }
+@font-face { font-family:'Liberation Sans'; src:url(fonts/print/LiberationSans-Bold.ttf); font-weight:700; font-style:normal }
+@font-face { font-family:'Liberation Sans'; src:url(fonts/print/LiberationSans-Italic.ttf); font-weight:400; font-style:italic }
+@font-face { font-family:'Liberation Sans'; src:url(fonts/print/LiberationSans-BoldItalic.ttf); font-weight:700; font-style:italic }
+@font-face { font-family:'Liberation Serif'; src:url(fonts/print/LiberationSerif-Regular.ttf); font-weight:400; font-style:normal }
+@font-face { font-family:'Liberation Serif'; src:url(fonts/print/LiberationSerif-Bold.ttf); font-weight:700; font-style:normal }
+@font-face { font-family:'Liberation Serif'; src:url(fonts/print/LiberationSerif-Italic.ttf); font-weight:400; font-style:italic }
+@font-face { font-family:'Liberation Serif'; src:url(fonts/print/LiberationSerif-BoldItalic.ttf); font-weight:700; font-style:italic }
+@font-face { font-family:'Liberation Mono'; src:url(fonts/print/LiberationMono-Regular.ttf); font-weight:400; font-style:normal }
+@font-face { font-family:'Liberation Mono'; src:url(fonts/print/LiberationMono-Bold.ttf); font-weight:700; font-style:normal }
+@font-face { font-family:'Liberation Mono'; src:url(fonts/print/LiberationMono-Italic.ttf); font-weight:400; font-style:italic }
+@font-face { font-family:'Liberation Mono'; src:url(fonts/print/LiberationMono-BoldItalic.ttf); font-weight:700; font-style:italic }
+@font-face { font-family:'Carlito'; src:url(fonts/print/Carlito-Regular.ttf); font-weight:400; font-style:normal }
+@font-face { font-family:'Carlito'; src:url(fonts/print/Carlito-Bold.ttf); font-weight:700; font-style:normal }
+@font-face { font-family:'Carlito'; src:url(fonts/print/Carlito-Italic.ttf); font-weight:400; font-style:italic }
+@font-face { font-family:'Carlito'; src:url(fonts/print/Carlito-BoldItalic.ttf); font-weight:700; font-style:italic }
+@font-face { font-family:'Caladea'; src:url(fonts/print/Caladea-Regular.ttf); font-weight:400; font-style:normal }
+@font-face { font-family:'Caladea'; src:url(fonts/print/Caladea-Bold.ttf); font-weight:700; font-style:normal }
+@font-face { font-family:'Caladea'; src:url(fonts/print/Caladea-Italic.ttf); font-weight:400; font-style:italic }
+@font-face { font-family:'Caladea'; src:url(fonts/print/Caladea-BoldItalic.ttf); font-weight:700; font-style:italic }
+@font-face { font-family:'Gelasio'; src:url(fonts/print/Gelasio-Regular.ttf); font-weight:400; font-style:normal }
+@font-face { font-family:'Gelasio'; src:url(fonts/print/Gelasio-Bold.ttf); font-weight:700; font-style:normal }
+@font-face { font-family:'Gelasio'; src:url(fonts/print/Gelasio-Italic.ttf); font-weight:400; font-style:italic }
+@font-face { font-family:'Gelasio'; src:url(fonts/print/Gelasio-BoldItalic.ttf); font-weight:700; font-style:italic }
+@font-face { font-family:'Fira Sans'; src:url(fonts/print/FiraSans-Regular.ttf); font-weight:400; font-style:normal }
+@font-face { font-family:'Fira Sans'; src:url(fonts/print/FiraSans-Bold.ttf); font-weight:700; font-style:normal }
+@font-face { font-family:'Fira Sans'; src:url(fonts/print/FiraSans-Italic.ttf); font-weight:400; font-style:italic }
+@font-face { font-family:'Fira Sans'; src:url(fonts/print/FiraSans-BoldItalic.ttf); font-weight:700; font-style:italic }
+@font-face { font-family:'Comic Relief'; src:url(fonts/print/ComicRelief-Regular.ttf); font-weight:400; font-style:normal }
+@font-face { font-family:'Comic Relief'; src:url(fonts/print/ComicRelief-Bold.ttf); font-weight:700; font-style:normal }
+@font-face { font-family:'DejaVu Sans'; src:url(fonts/print/DejaVuSans-Regular.ttf); font-weight:400; font-style:normal }
+@font-face { font-family:'DejaVu Sans'; src:url(fonts/print/DejaVuSans-Bold.ttf); font-weight:700; font-style:normal }
+@font-face { font-family:'DejaVu Sans'; src:url(fonts/print/DejaVuSans-Italic.ttf); font-weight:400; font-style:italic }
+@font-face { font-family:'DejaVu Sans'; src:url(fonts/print/DejaVuSans-BoldItalic.ttf); font-weight:700; font-style:italic }
+@font-face { font-family:'DejaVu Sans Condensed'; src:url(fonts/print/DejaVuSansCondensed-Regular.ttf); font-weight:400; font-style:normal }
+@font-face { font-family:'DejaVu Sans Condensed'; src:url(fonts/print/DejaVuSansCondensed-Bold.ttf); font-weight:700; font-style:normal }
+@font-face { font-family:'DejaVu Sans Condensed'; src:url(fonts/print/DejaVuSansCondensed-Italic.ttf); font-weight:400; font-style:italic }
+@font-face { font-family:'DejaVu Sans Condensed'; src:url(fonts/print/DejaVuSansCondensed-BoldItalic.ttf); font-weight:700; font-style:italic }
 :root {
   color-scheme:light dark;
   --chrome:#e9edf3; --surface:#fff; --ink:#1f1f1f; --soft:#5f6368; --line:#dde3ea; --hover:#f0f4f9;
@@ -144,6 +183,10 @@ dialog::backdrop { background:#0008 }
 #changing th:first-child { white-space:nowrap; padding-right:16px }
 #changing .actions, #conflict .actions { margin-top:16px }
 #warnings li { margin-bottom:4px }
+#sizes { display:grid; grid-template-columns:1fr 1fr; gap:8px 14px; border:0; margin:0; padding:0 }
+#sizes > .wide { grid-column:1 / -1 }
+#sizes p { margin:0 }
+#sizes input[type=number], #sizes select { width:100% }
 #layouts .actions { margin-top:16px }
 #layouts { width:min(540px,94vw) }
 #saved { max-height:50vh; overflow:auto }

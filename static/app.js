@@ -1,7 +1,8 @@
 import { SLIDERS, combine, tidy } from './adjust.js';
 import { PRINTED, artist, el } from './draw.js';
-import { faceMetrics, foldOf, textZones } from './geometry.js';
-import { GAP, MARGIN, arrangements, chapters, divide, focus, share } from './layouts.js';
+import { faceMetrics, foldOf, placeBar, textZones } from './geometry.js';
+import { icon } from './icons.js';
+import { LAYOUTS, MARGIN, arrangements, cells, chapters, divide, focus, share } from './layouts.js';
 
 const $ = (id) => document.getElementById(id);
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -34,6 +35,7 @@ function toast(text) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { $('toast').hidden = true; }, 5000);
 }
+for (const n of document.querySelectorAll('[data-icon]')) n.prepend(icon(n.dataset.icon));
 const guarded = (fn) => async (...args) => { try { await fn(...args); } catch (e) { toast(e.message); } };
 
 /* ---------- Home ---------- */
@@ -107,6 +109,7 @@ const open = guarded(async (id) => {
   project.styles ||= clone(STYLES);
   notes = []; loadNotes();
   snapshot = state();
+  aim();
   loadFonts();
   $('home').hidden = true;
   $('editor').hidden = false;
@@ -326,7 +329,7 @@ function setBackdrop(i, side) {
 }
 
 /* ---------- Canvas ---------- */
-let sheet, overlay;
+let sheet, overlay, busy = false;
 function draw() {
   tidy();
   const stage = $('stage'), { w, h } = sheetSize();
@@ -360,9 +363,9 @@ function draw() {
   // Pointers select in press(); focus is for the keyboard.
   sheet.onmousedown = (e) => e.preventDefault();
   for (const n of sheet.querySelectorAll('.item')) reach(n, items().find((i) => i.id === n.dataset.id));
-  const was = document.activeElement?.closest('#canvas .item')?.dataset.id;
+  const was = document.activeElement?.closest('#canvas .item')?.dataset.id, at = barFocus();
   $('canvas').replaceChildren(sheet);
-  drawOverlay();
+  drawOverlay([], at);
   if (was) (sheet.querySelector(`[data-id="${was}"]`) || $('stage')).focus({ preventScroll: true });
 }
 /* Let the Tab key select an item. */
@@ -405,7 +408,41 @@ function ruler(axis) {
   node.onpointerdown = (e) => pullGuide(e, axis === 'x' ? 'y' : 'x');
   return node;
 }
-function drawOverlay(snaps = []) {
+/* The small toolbar beside what is selected. */
+function barTools(list) {
+  const [i] = list, end = [tool('duplicate', 'Duplicate', () => paste(list), 'Ctrl+D'), tool('delete', 'Delete', remove, 'Del')], gap = () => el('span', { className: 'gap' });
+  if (list.length > 1) return [...alignTools(list).flat(), gap(), ...end];
+  if (cropping === i.id) return [tool('done', 'Done moving', uncrop, 'Esc')];
+  if (i.type === 'text') return [...lookTools(i), gap(), ...end];
+  return [...(i.asset ? [tool('crop', 'Move in the frame', () => crop(i)), tool('whole', 'Show whole photo', () => showWhole(i)), gap()] : []),
+    tool('forward', 'Bring forward', () => restack('up')), tool('backward', 'Send backward', () => restack('down')), gap(), ...end];
+}
+const barFocus = () => (document.activeElement?.closest('#canvas .bar') ? document.activeElement.ariaLabel : null);
+function drawBar(focus) {
+  const list = chosen();
+  if (!list.length || busy) { if (focus) $('stage').focus({ preventScroll: true }); return; }
+  const bar = el('div', { className: 'bar', role: 'toolbar', ariaLabel: 'Selection' }, ...barTools(list));
+  // Not for the page below it.
+  bar.onpointerdown = bar.ondblclick = (e) => e.stopPropagation();
+  overlay.append(bar);
+  moveBar();
+  const all = [...bar.querySelectorAll('button')];
+  if (focus) (all.find((n) => n.ariaLabel === focus) || all[0]).focus({ preventScroll: true });
+}
+function moveBar() {
+  const bar = overlay?.querySelector('.bar'), list = chosen();
+  if (!bar || !list.length) return;
+  const stage = $('stage'), s = stage.getBoundingClientRect(), p = sheet.getBoundingClientRect(), b = union(list);
+  const view = { x: s.left - p.left, y: s.top - p.top, r: s.left - p.left + stage.clientWidth, b: s.top - p.top + stage.clientHeight };
+  const box = { x: b.x * scale, y: b.y * scale, r: b.r * scale, b: b.b * scale };
+  bar.style.visibility = box.r < view.x || box.x > view.r || box.b < view.y || box.y > view.b ? 'hidden' : '';
+  bar.style.maxWidth = `${stage.clientWidth - 8}px`;
+  if (list.length === 1 && list[0].r) box.b += 28; // the handle that turns it can be below
+  const { x, y } = placeBar(box, { w: bar.offsetWidth, h: bar.offsetHeight }, view);
+  Object.assign(bar.style, { left: `${x}px`, top: `${y}px` });
+}
+$('stage').addEventListener('scroll', moveBar);
+function drawOverlay(snaps = [], focus = barFocus()) {
   overlay.replaceChildren();
   for (const axis of ['x', 'y']) guides()[axis].forEach((at, n) => {
     const line = el('div', { className: `own ${axis}`, title: 'Drag to move, or off the page to remove', style: { [axis === 'x' ? 'left' : 'top']: `${at * scale}px` } }, el('span', { textContent: `${round(at)} mm` }));
@@ -432,6 +469,7 @@ function drawOverlay(snaps = []) {
       ? { left: `${g.at * scale}px`, top: 0, width: '1px', height: '100%' }
       : { top: `${g.at * scale}px`, left: 0, height: '1px', width: '100%' } }));
   }
+  drawBar(focus);
 }
 function refresh(list, snaps) {
   for (const i of list) sheet.querySelector(`[data-id="${i.id}"]`)?.replaceWith(reach(drawItem(i, scale, 'preview'), i));
@@ -458,13 +496,15 @@ function track(event, move, done) {
     if (e.pointerId !== id) return;
     const p = point(e);
     if (!moved && Math.hypot(p.x - from.x, p.y - from.y) * scale < 3) return;
-    moved = true;
+    moved = busy = true;
     move(p.x - from.x, p.y - from.y, e, p);
   };
   const onEnd = (e) => {
     if (e.pointerId !== id) return;
     for (const [n, f] of [['pointermove', onMove], ['pointerup', onEnd], ['pointercancel', onEnd]]) window.removeEventListener(n, f);
+    busy = false;
     done(moved);
+    if (moved) drawOverlay();
   };
   for (const [n, f] of [['pointermove', onMove], ['pointerup', onEnd], ['pointercancel', onEnd]]) window.addEventListener(n, f);
 }
@@ -584,6 +624,8 @@ function crop(i) {
   draw(); drawPanel();
   toast('Drag to move the photo in its frame, scroll to zoom. Press Esc when done.');
 }
+function uncrop() { settle(); cropping = null; drawOverlay(); drawPanel(); }
+function showWhole(i) { const h = round(i.w / aspect(i.asset)); i.y = round(i.y + (i.h - h) / 2); i.h = h; i.zoom = 1; commit(); }
 let wheelTimer = 0;
 /* Zooming with the wheel is one change, made when the wheel stops or something else happens. */
 function settle() {
@@ -623,37 +665,11 @@ $('add-text').onclick = () => { add(makeText(centre(100, 25))); $('panel').query
 $('add-shape').onclick = () => add(makeShape(centre(60, 60)));
 $('add-frame').onclick = () => add(makePhoto(null, centre(90, 60)));
 
-/* Each layout is a list of [x, y, w, h] as parts of the area inside the margin. */
-const halves = (n, v) => Array.from({ length: n }, (_, k) => (v ? [0, k / n, 1, 1 / n] : [k / n, 0, 1 / n, 1]));
-const grid = (c, r) => Array.from({ length: c * r }, (_, k) => [(k % c) / c, Math.floor(k / c) / r, 1 / c, 1 / r]);
-const LAYOUTS = {
-  'Full page': { bleed: true, cells: [[0, 0, 1, 1]] },
-  '1 photo': { cells: [[0, 0, 1, 1]] },
-  '1 photo and caption': { cells: [[0, 0, 1, 0.85]], text: [0, 0.87, 1, 0.13] },
-  '2 stacked': { cells: halves(2, true) },
-  '2 side by side': { cells: halves(2) },
-  '3: one large on top': { cells: [[0, 0, 1, 0.6], [0, 0.6, 0.5, 0.4], [0.5, 0.6, 0.5, 0.4]] },
-  '3: one large at left': { cells: [[0, 0, 0.6, 1], [0.6, 0, 0.4, 0.5], [0.6, 0.5, 0.4, 0.5]] },
-  '4 grid': { cells: grid(2, 2) },
-  '6 grid': { cells: grid(2, 3) },
-  '9 grid': { cells: grid(3, 3) },
-};
-function cells(layout, space) {
-  const margin = layout.bleed ? 0 : MARGIN, gap = layout.bleed ? 0 : GAP;
-  const fit = ([x, y, w, h]) => ({
-    x: round(space.x + margin + x * (space.w - 2 * margin) + (x > 0 ? gap / 2 : 0)),
-    y: round(space.y + margin + y * (space.h - 2 * margin) + (y > 0 ? gap / 2 : 0)),
-    w: round(w * (space.w - 2 * margin) - (x > 0 ? gap / 2 : 0) - (x + w < 0.999 ? gap / 2 : 0)),
-    h: round(h * (space.h - 2 * margin) - (y > 0 ? gap / 2 : 0) - (y + h < 0.999 ? gap / 2 : 0)) });
-  return { photos: layout.cells.map(fit), text: layout.text && fit(layout.text) };
-}
-$('layout').append(el('option', { value: '', textContent: 'Choose…' }), ...Object.keys(LAYOUTS).map((n) => el('option', { value: n, textContent: n })));
-$('layout').onchange = () => {
-  const layout = LAYOUTS[$('layout').value], space = layout && chosenSpace();
-  $('layout').value = '';
+function useLayout(name) {
+  const layout = LAYOUTS[name], space = chosenSpace();
   if (!space) return;
   const { photos, text } = cells(layout, space);
-  const here = items().filter((i) => i.type === 'photo' && within(i, space));
+  const here = photosIn(space);
   if (here.filter((i) => i.asset).length > photos.length) return toast('There are more photos here than this layout holds. Remove some first.');
   here.sort((a, b) => !a.asset - !b.asset);
   here.splice(photos.length).forEach((i) => items().splice(items().indexOf(i), 1));
@@ -661,9 +677,32 @@ $('layout').onchange = () => {
   if (text) items().push({ ...makeText(text), text: 'Caption', align: 'center' });
   selected.clear(); cropping = null;
   commit();
-};
+}
+const count = (n) => `${n} photo${n === 1 ? '' : 's'}`;
+/* The layouts as small pictures of the page they are for. */
+function drawLayouts(space) {
+  const have = photosIn(space).filter((i) => i.asset).length, s = 72 / Math.max(space.w, space.h);
+  const close = () => $('layout-menu').hidePopover();
+  const picture = ([name, layout]) => {
+    const { photos, text } = cells(layout, { ...space, x: 0, y: 0 }), few = photos.length < have;
+    const part = (b, className) => el('i', { className, style: { left: `${b.x * s}px`, top: `${b.y * s}px`, width: `${b.w * s}px`, height: `${b.h * s}px` } });
+    return el('button', { ariaDisabled: String(few), title: few ? `Holds ${count(photos.length)}; this page has ${have}` : '', onclick: () => { close(); useLayout(name); } },
+      el('span', { className: 'mini', style: { width: `${space.w * s}px`, height: `${space.h * s}px` } }, ...photos.map((b) => part(b, 'photo')), ...(text ? [part(text, 'text')] : [])), name);
+  };
+  $('layout-menu').replaceChildren(el('div', {}, ...Object.entries(LAYOUTS).map(picture)), button('My layouts…', () => { close(); showLayouts(); }));
+}
+$('layout-menu').addEventListener('beforetoggle', (e) => {
+  if (e.newState !== 'open') return;
+  const space = chosenSpace();
+  if (!space) return e.preventDefault();
+  drawLayouts(space);
+  // Under its button, but inside the window.
+  const at = $('layouts-open').getBoundingClientRect(), width = Math.min(460, innerWidth - 16), top = Math.max(8, Math.min(at.bottom + 6, innerHeight - 380));
+  Object.assign($('layout-menu').style, { width: `${width}px`, left: `${clamp(at.left, 8, innerWidth - width - 8)}px`, top: `${top}px`, maxHeight: `${innerHeight - top - 8}px` });
+});
 const roomIn = (space) => ({ x: space.x + MARGIN, y: space.y + MARGIN, w: space.w - 2 * MARGIN, h: space.h - 2 * MARGIN });
 const within = (i, space) => i.x + i.w / 2 >= space.x && i.x + i.w / 2 < space.x + space.w;
+const photosIn = (space) => items().filter((i) => i.type === 'photo' && within(i, space));
 const shape = (asset) => { const p = info(asset); return { id: asset, ratio: aspect(asset), w: p?.w, h: p?.h, time: Date.parse(p?.taken) || 0, taken: p?.taken || '' }; };
 const moved = (box, room) => ({ x: round(room.x + box.x), y: round(room.y + box.y), w: round(box.w), h: round(box.h) });
 /* The space the toolbar points at, or nothing if that is not printed. */
@@ -751,7 +790,6 @@ const showLayouts = guarded(async () => {
   if (!list.length) $('saved').append(el('p', { textContent: 'None yet.' }));
   if (!$('layouts').open) $('layouts').showModal();
 });
-$('my-layouts').onclick = showLayouts;
 $('layouts-close').onclick = () => $('layouts').close();
 $('keep-layout').onsubmit = guarded(async (e) => {
   e.preventDefault();
@@ -968,6 +1006,10 @@ function field(label, type, value, set, { list, ...extra } = {}) {
   return type === 'checkbox' ? el('label', { className: 'check' }, input, label) : el('label', {}, label, input);
 }
 const button = (text, onclick, title = '') => el('button', { textContent: text, onclick, title });
+/* A button with only an icon; pointing at it tells what it does. */
+const tool = (name, label, onclick, keys = '') => el('button', { className: 'tool', ariaLabel: label, title: keys ? `${label} (${keys})` : label, onclick }, icon(name));
+/* The same for something that is on or off. */
+const toggle = (node, on) => Object.assign(node, { ariaPressed: String(on) });
 const row = (...kids) => el('div', { className: 'row' }, ...kids);
 const box = (...kids) => el('div', { className: 'grid' }, ...kids);
 function choice(label, value, options, set) {
@@ -1020,33 +1062,46 @@ function paste(list, offset = 5) {
   commit();
 }
 function drawPanel() {
-  const panel = $('panel'), list = chosen(), shown = panel.querySelector('.adjust');
-  if (shown) adjustOpen = shown.open;
+  const panel = $('panel'), list = chosen();
   const at = panel.contains(document.activeElement) ? controls().indexOf(document.activeElement) : -1;
   panel.replaceChildren(...panelFor(list));
   if (at >= 0) controls()[at]?.focus({ preventScroll: true });
 }
+/* A part of the panel that opens and closes, and stays as it was left. */
+const opened = new Map();
+function section(name, title, open, ...kids) {
+  const node = el('details', { open: opened.get(name) ?? open }, el('summary', { textContent: title, onclick: () => opened.set(name, !node.open) }), ...kids);
+  return node;
+}
+const alignTools = (list) => [
+  [tool('left', 'Align left', () => align('left')), tool('centre', 'Centre across', () => align('centre')), tool('right', 'Align right', () => align('right')),
+    ...(list.length > 2 ? [tool('across', 'Space evenly across', () => distribute('x', 'r', 'x'))] : [])],
+  [tool('top', 'Align top', () => align('top')), tool('middle', 'Centre down', () => align('middle')), tool('bottom', 'Align bottom', () => align('bottom')),
+    ...(list.length > 2 ? [tool('down', 'Space evenly down', () => distribute('y', 'b', 'y'))] : [])]];
+function lookTools(i) {
+  const set = (name, v) => () => { i[name] = v; commit(); };
+  return [toggle(tool('bold', 'Bold', set('bold', !i.bold)), i.bold), toggle(tool('italic', 'Italic', set('italic', !i.italic)), i.italic), el('span', { className: 'gap' }),
+    toggle(tool('textLeft', 'Text at the left', set('align', 'left')), i.align === 'left'), toggle(tool('textCenter', 'Text in the centre', set('align', 'center')), i.align === 'center'), toggle(tool('textRight', 'Text at the right', set('align', 'right')), i.align === 'right')];
+}
+const captions = (photos) => { const parts = captionPanel(photos); return parts.length ? [section('Caption', 'Caption', false, ...parts)] : []; };
 function panelFor(list) {
   if (!list.length) return pagePanel();
   const parts = [];
   if (list.length === 1) parts.push(...itemPanel(list[0]));
   else {
-    parts.push(el('h3', { textContent: `${list.length} items` }),
-      row(...['left', 'centre', 'right'].map((a) => button(a, () => align(a)))),
-      row(...['top', 'middle', 'bottom'].map((a) => button(a, () => align(a)))));
-    if (list.length > 2) parts.push(row(button('Space across', () => distribute('x', 'r', 'x')), button('Space down', () => distribute('y', 'b', 'y'))));
+    parts.push(el('h3', { textContent: `${list.length} items` }), section('Align', 'Align', true, ...alignTools(list).map((t) => row(...t))));
   }
   const photos = list.filter((i) => i.type === 'photo' && i.asset), texts = list.filter((i) => i.type === 'text');
-  if (list.length > 1 && texts.length) parts.push(...stylePanel(texts));
-  if (photos.length) parts.push(...captionPanel(photos));
-  if (list.length > 1 && photos.length) parts.push(adjustPanel(`Adjust ${photos.length} photo${photos.length > 1 ? 's' : ''}`, photos));
-  parts.push(el('h3', { textContent: 'Order' }),
-    row(button('To front', () => restack('front')), button('Forward', () => restack('up'))),
-    row(button('To back', () => restack('back')), button('Backward', () => restack('down'))),
-    row(button('Duplicate', () => paste(list), 'Ctrl+D'), button('Delete', remove, 'Delete')));
+  if (list.length > 1) {
+    if (texts.length) parts.push(section('Texts', 'Text style', false, ...stylePanel(texts)));
+    if (photos.length) parts.push(...captions(photos), adjustPanel(`Adjust ${count(photos.length)}`, photos));
+  }
+  parts.push(section('Order', 'Order', false,
+    row(tool('front', 'Bring to front', () => restack('front')), tool('forward', 'Bring forward', () => restack('up')), tool('backward', 'Send backward', () => restack('down')), tool('toBack', 'Send to back', () => restack('back'))),
+    row(tool('duplicate', 'Duplicate', () => paste(list), 'Ctrl+D'), tool('delete', 'Delete', remove, 'Del'))));
   return parts;
 }
-let adjustOpen = false, copied = null;
+let copied = null;
 const SHOWN = { exposure: 'Exposure', contrast: 'Contrast', shadows: 'Shadows', highlights: 'Highlights', warmth: 'Warmth', saturation: 'Saturation', sharpness: 'Sharpness' };
 /* Sliders that change `adjust` of every target. They start from the first one. */
 function adjustPanel(title, targets, hint) {
@@ -1063,12 +1118,10 @@ function adjustPanel(title, targets, hint) {
   };
   const paste = button('Paste', () => store(copied)), reset = button('Reset', () => store(null));
   paste.disabled = !copied; reset.disabled = !changed;
-  const node = el('details', { className: 'adjust', open: adjustOpen },
-    el('summary', { textContent: changed ? `${title} (changed)` : title }),
+  return section('Adjust', changed ? `${title} (changed)` : title, false,
     ...(hint ? [el('p', { textContent: hint })] : []), ...SLIDERS.map(slider),
     field('Black and white', 'checkbox', !!now.bw, (v) => set('bw', v)),
     row(button('Copy', () => { copied = clone(targets[0].adjust || {}); drawPanel(); }), paste, reset));
-  return node;
 }
 function about(art) {
   const made = [art.name, art.by && `by ${art.by}`, art.license].filter(Boolean).join(', ');
@@ -1082,15 +1135,12 @@ function itemPanel(i) {
   const parts = [];
   if (i.type === 'text') {
     const area = el('textarea', { value: i.text, maxLength: 20000, ariaLabel: 'Text', oninput: () => { i.text = area.value; refresh([i]); }, onchange: commit });
-    parts.push(el('h3', { textContent: 'Text' }), area, ...stylePanel([i]),
+    parts.push(el('h3', { textContent: 'Text' }), area, section('Text style', 'Text style', true, ...stylePanel([i]), row(...lookTools(i)),
       field('Font', 'text', i.font, (v) => { if (/^[\p{L}\p{N}_ .-]{1,60}$/u.test(v)) i.font = v; else toast('That font name cannot be used'); }, { list: 'fonts' }),
       box(field('Size (pt)', 'number', i.size, (v) => { i.size = Math.round(v); }, { min: 4, max: 400 }),
         field('Colour', 'color', i.color, (v) => { i.color = v; }),
-        choice('Across', i.align, ['left', 'center', 'right'], (v) => { i.align = v; }),
-        choice('Down', i.valign, ['top', 'middle', 'bottom'], (v) => { i.valign = v; }),
-        field('Bold', 'checkbox', i.bold, (v) => { i.bold = v; }),
-        field('Italic', 'checkbox', i.italic, (v) => { i.italic = v; })),
-      el('p', { textContent: project.print ? `The file will hold the font ${PRINTED[i.font] || 'Liberation Sans'}.` : 'Use a font that Fotowelt also has. Line breaks can differ slightly, so check them there.' }));
+        choice('Place in the box', i.valign, ['top', 'middle', 'bottom'], (v) => { i.valign = v; })),
+      el('p', { textContent: project.print ? `The file will hold the font ${PRINTED[i.font] || 'Liberation Sans'}.` : 'Use a font that Fotowelt also has. Line breaks can differ slightly, so check them there.' })));
   } else if (i.type === 'photo') {
     const art = artwork(i.asset);
     parts.push(el('h3', { textContent: art ? 'Artwork' : i.asset ? 'Photo' : 'Empty frame' }));
@@ -1099,27 +1149,25 @@ function itemPanel(i) {
       const sharp = dpi(bled(i));
       if (sharp) parts.push(el('p', { className: sharp < 150 ? 'warn' : '', textContent: `${Math.round(sharp)} dpi${sharp < 150 ? ': may look blurry in print' : ''}` }));
       if (better(i, key)) parts.push(button('Keep faces in view', () => { keepFaces(i); commit(); }));
-      parts.push(field('Zoom', 'range', i.zoom, (v) => { i.zoom = v; }, { min: 1, max: 5, step: 0.01 }),
+      parts.push(section('Frame', 'In the frame', true,
+        field('Zoom', 'range', i.zoom, (v) => { i.zoom = v; }, { min: 1, max: 5, step: 0.01 }),
         field('Move across', 'range', i.fx, (v) => { i.fx = v; }, { min: 0, max: 1, step: 0.01 }),
         field('Move down', 'range', i.fy, (v) => { i.fy = v; }, { min: 0, max: 1, step: 0.01 }),
-        row(button(cropping === i.id ? 'Done moving' : 'Move in the frame', () => { if (cropping === i.id) { cropping = null; drawOverlay(); drawPanel(); } else crop(i); })),
-        row(button('Show whole photo', () => { const h = round(i.w / aspect(i.asset)); i.y = round(i.y + (i.h - h) / 2); i.h = h; i.zoom = 1; commit(); }),
-          button('Empty the frame', () => { i.asset = null; i.adjust = null; commit(); })),
-        adjustPanel('Adjust', [i]), el('h3', { textContent: 'Use as background' }), row(...(key === 'cover' ? [button('Whole cover', () => setBackdrop(i, 'both'))]
-          : [...['left', 'right'].filter((s) => hasSide(key, s)).map((s) => button(s === 'left' ? 'Left page' : 'Right page', () => setBackdrop(i, s))),
-            ...(hasSide(key, 'left') && hasSide(key, 'right') ? [button('Both pages', () => setBackdrop(i, 'both'))] : [])])));
+        row(button(cropping === i.id ? 'Done moving' : 'Move in the frame', () => (cropping === i.id ? uncrop() : crop(i)))),
+        row(button('Show whole photo', () => showWhole(i)), button('Empty the frame', () => { i.asset = null; i.adjust = null; commit(); }))),
+      adjustPanel('Adjust', [i]), ...captions([i]));
     } else parts.push(el('p', { textContent: 'Drop a photo here, or click one at the left.' }));
   } else parts.push(el('h3', { textContent: 'Colour block' }), field('Colour', 'color', i.color, (v) => { i.color = v; }));
-  parts.push(el('h3', { textContent: 'Position (mm)' }),
-    box(num('Left', 'x'), num('Top', 'y'), num('Width', 'w', { min: 1 }), num('Height', 'h', { min: 1 }), num('Rotation (°)', 'r', { min: -360, max: 360 })));
-  if (i.type !== 'text') {
-    const sides = ['left', 'right'].filter((s) => hasSide(key, s));
-    parts.push(row(...sides.map((s) => button(`Fill ${s}`, () => fill(i, s))), ...(sides.length > 1 ? [button('Fill both', () => fill(i, 'both'))] : [])),
-      el('h3', { textContent: 'Style' }),
-      box(num('Border (mm)', 'borderWidth', { min: 0, max: 50 }), field('Border colour', 'color', i.borderColor, (v) => { i.borderColor = v; }),
-        num('Round corners', 'radius', { min: 0, max: 500 }), field('Opacity', 'range', i.opacity, (v) => { i.opacity = v; }, { min: 0, max: 1, step: 0.05 })),
-      field('Shadow', 'checkbox', i.shadow, (v) => { i.shadow = v; }));
-  }
+  const sides = ['left', 'right'].filter((s) => hasSide(key, s)), flat = i.type !== 'text';
+  parts.push(section('Position', 'Position and size', false,
+    box(num('Left (mm)', 'x'), num('Top (mm)', 'y'), num('Width (mm)', 'w', { min: 1 }), num('Height (mm)', 'h', { min: 1 }), num('Rotation (°)', 'r', { min: -360, max: 360 })),
+    ...(flat ? [row(...sides.map((s) => button(`Fill ${s}`, () => fill(i, s))), ...(sides.length > 1 ? [button('Fill both', () => fill(i, 'both'))] : []))] : [])));
+  if (flat) parts.push(section('Style', 'Style', false,
+    box(num('Border (mm)', 'borderWidth', { min: 0, max: 50 }), field('Border colour', 'color', i.borderColor, (v) => { i.borderColor = v; }),
+      num('Round corners', 'radius', { min: 0, max: 500 }), field('Opacity', 'range', i.opacity, (v) => { i.opacity = v; }, { min: 0, max: 1, step: 0.05 })),
+    field('Shadow', 'checkbox', i.shadow, (v) => { i.shadow = v; })));
+  if (i.type === 'photo' && i.asset) parts.push(section('Background', 'Use as background', false, row(...(key === 'cover' ? [button('Whole cover', () => setBackdrop(i, 'both'))]
+    : [...sides.map((s) => button(s === 'left' ? 'Left page' : 'Right page', () => setBackdrop(i, s))), ...(sides.length > 1 ? [button('Both pages', () => setBackdrop(i, 'both'))] : [])]))));
   return parts;
 }
 function moveSpread(by) {
@@ -1220,7 +1268,9 @@ function drawTray() {
   }));
 }
 $('unused').onchange = drawTray;
-function show(k) { settle(); key = k; selected.clear(); cropping = null; $('side').value = hasSide(k, 'left') ? 'left' : 'right'; drawAll(); }
+/* Point the layout tools at a page that is printed. */
+function aim() { $('side').value = hasSide(key, 'left') ? 'left' : 'right'; }
+function show(k) { settle(); key = k; selected.clear(); cropping = null; aim(); drawAll(); }
 const stripCache = new Map();
 function drawStrip() {
   const nodes = order().map((k) => {
@@ -1271,7 +1321,7 @@ $('panel').addEventListener('keydown', (e) => {
   });
 });
 document.addEventListener('keydown', (e) => {
-  if ($('editor').hidden || document.querySelector('dialog[open]') || e.target.closest('input, textarea, select')) return;
+  if ($('editor').hidden || document.querySelector('dialog[open], :popover-open') || e.target.closest('input, textarea, select')) return;
   const mod = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
   const step = { arrowleft: [-1, 0], arrowright: [1, 0], arrowup: [0, -1], arrowdown: [0, 1] }[k];
   if (mod && k === 'z') e.shiftKey ? travel(future, past) : travel(past, future);
@@ -1533,7 +1583,7 @@ function visit({ page, item, asset }) {
   const k = page ?? Object.keys(project.spreads).find(uses);
   if (!project.spreads[k]) return;
   $('exporting').close();
-  key = k; cropping = null;
+  key = k; cropping = null; aim();
   selected = new Set(items().filter((i) => (item ? i.id === item : asset && i.asset === asset)).map((i) => i.id));
   drawAll();
 }

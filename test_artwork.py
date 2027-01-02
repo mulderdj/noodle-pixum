@@ -62,6 +62,15 @@ def test_commons_shows_only_free_images_unless_asked(web):
     assert [(r['id'], r['credit']) for r in more['items']] == [('1', False), ('3', True)]
 
 
+def test_commons_tells_when_it_cannot_search(monkeypatch):
+    busy = httpx.MockTransport(lambda _: httpx.Response(200, json={
+        'error': {'code': 'cirrussearch-too-busy-error', 'info': 'Search is currently too busy.'}}))
+    monkeypatch.setattr(artwork, 'web', httpx.AsyncClient(transport=busy))
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(artwork.search_commons('flower', 'all', False, 1))
+    assert caught.value.status_code == 503 and 'Try again later' in caught.value.detail
+
+
 def test_openverse_uses_the_key(web, monkeypatch):
     with pytest.raises(HTTPException):
         asyncio.run(artwork.search_openverse('sea', 'all', False, 1))

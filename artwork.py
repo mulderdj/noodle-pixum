@@ -115,6 +115,8 @@ async def search_commons(query, kind, credit, page):
         'gsrnamespace': 6, 'gsrsearch': search, 'gsrlimit': size, 'gsroffset': (page - 1) * size,
         'prop': 'imageinfo', 'iiprop': 'url|size|mime|extmetadata', 'iiurlwidth': 320,
         'iiextmetadatafilter': 'License|LicenseShortName|LicenseUrl|Artist'})
+    if 'error' in body:  # sent with status 200, for example when the search is too busy
+        raise HTTPException(503, 'Wikimedia Commons cannot search right now. Try again later')
     found = []
     for entry in sorted(body.get('query', {}).get('pages', []), key=lambda p: p.get('index', 0)):
         facts = (entry.get('imageinfo') or [{}])[0]

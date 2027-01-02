@@ -14,11 +14,12 @@ const round = (v) => Math.round(v * 100) / 100;
 const uid = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
 const clone = (v) => JSON.parse(JSON.stringify(v));
 
+const me = uid();
 let project, key = '0', selected = new Set(), cropping = null, clipboard = [];
 let past = [], future = [], snapshot = '', dirty = false, saving = null, saveTimer, scale = 1;
 
 async function api(path, options) {
-  const reply = await fetch(`api/${path}`, options);
+  const reply = await fetch(`api/${path}`, options).catch(() => { throw new Error('No connection to the album app'); });
   if (!reply.ok) {
     const body = await reply.json().catch(() => ({}));
     const error = new Error(typeof body.detail === 'string' ? body.detail : `Request failed (${reply.status})`);
@@ -107,8 +108,11 @@ function touch() {
   dirty = true;
   $('status').textContent = 'Saving…';
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => flush().catch((e) => toast(e.message)), 800);
+  saveTimer = setTimeout(autosave, 800);
 }
+let failing = false;
+const autosave = () => flush().catch((e) => { if (!failing && e.status !== 409) toast(e.message); failing = true; });
+window.addEventListener('online', () => { if (dirty) autosave(); });
 function travel(from, to) {
   if (!from.length) return;
   to.push(snapshot);
@@ -125,20 +129,33 @@ async function flush() {
     dirty = false;
     saving = api(`projects/${project.id}`, {
       method: 'PUT', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ rev: project.rev, ...JSON.parse(state()) }),
+      body: JSON.stringify({ rev: project.rev, by: me, ...JSON.parse(state()) }),
     });
     try {
       project.rev = (await saving).rev;
+      failing = false;
       if (!dirty) $('status').textContent = 'Saved';
     } catch (error) {
       dirty = true;
       $('status').textContent = 'Not saved';
-      if (error.status === 409) error.message += '. Reload the page to see that version.';
+      if (error.status === 409) { if (!$('conflict').open) $('conflict').showModal(); }
+      else if (!error.status || error.status >= 500) {
+        $('status').textContent = 'Not saved, trying again…';
+        clearTimeout(saveTimer);
+        saveTimer = setTimeout(autosave, 5000);
+      }
       throw error;
     } finally { saving = null; }
   }
 }
 window.addEventListener('beforeunload', (e) => { if (dirty || saving) e.preventDefault(); });
+$('keep-mine').onclick = guarded(async () => {
+  const made = await api(`projects/${project.id}/copy`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ rev: project.rev, ...JSON.parse(state()) }) });
+  $('conflict').close();
+  await open(made.id);
+  toast('This is the copy with your changes.');
+});
+$('take-theirs').onclick = () => { $('conflict').close(); open(project.id); };
 $('undo').onclick = () => travel(past, future);
 $('redo').onclick = () => travel(future, past);
 $('title').onchange = () => { project.name = $('title').value.trim() || project.name; $('title').value = project.name; commit(); };
@@ -181,8 +198,17 @@ const dpi = (i) => { const p = info(i.asset); return p?.w ? 25.4 * Math.min(p.w 
 /* Size of the full photo behind its frame, in mm. */
 const cover = (i) => { const a = aspect(i.asset), w = Math.max(i.w, i.h * a) * i.zoom; return { w, h: w / a }; };
 
+/* What lies on the edge of the sheet runs on past it, because the printer cuts there. exporter.py does the same. */
+const bleed = (k) => (k === 'cover' ? 10 : 3);
+function bled(i, k = key) {
+  if (i.type === 'text' || i.r % 360 || i.radius) return i;
+  const size = sheetSize(k), by = bleed(k);
+  const from = (v) => (v >= -by && v <= 0.5 ? -by : v), to = (v, edge) => (v >= edge - 0.5 && v <= edge + by ? edge + by : v);
+  const x = from(i.x), y = from(i.y);
+  return { ...i, x, y, w: to(i.x + i.w, size.w) - x, h: to(i.y + i.h, size.h) - y };
+}
 /* A background image together with the box it fills. */
-const backdrop = (k, side) => ({ ...area(k, side), ...project.spreads[k].background.images[side] });
+const backdrop = (k, side) => ({ ...bled({ ...area(k, side), r: 0 }, k), ...project.spreads[k].background.images[side] });
 function setBackdrop(i, side) {
   const { images } = spread().background;
   if (side === 'both') { delete images.left; delete images.right; } else delete images.both;
@@ -192,7 +218,8 @@ function setBackdrop(i, side) {
   commit();
 }
 
-function drawItem(i, s, size) {
+function drawItem(item, s, size, k = key) {
+  const i = bled(item, k);
   const node = el('div', { className: 'item', style: {
     left: `${i.x * s}px`, top: `${i.y * s}px`, width: `${i.w * s}px`, height: `${i.h * s}px`, transform: `rotate(${i.r}deg)` } });
   node.dataset.id = i.id;
@@ -233,17 +260,18 @@ function drawSheet(k, s, size) {
   const { w, h } = sheetSize(k), { background, items: list } = project.spreads[k];
   const sheet = el('div', { className: 'sheet', style: { width: `${w * s}px`, height: `${h * s}px` } });
   for (const side of k === 'cover' ? ['left'] : ['left', 'right']) {
-    if (background[side]) sheet.append(el('div', { className: 'ground', style: {
-      background: background[side], left: side === 'left' ? 0 : '50%', width: k === 'cover' ? '100%' : '50%' } }));
+    if (!background[side]) continue;
+    const i = bled({ ...area(k, k === 'cover' ? 'both' : side), r: 0 }, k);
+    sheet.append(el('div', { className: 'ground', style: { background: background[side], left: `${i.x * s}px`, top: `${i.y * s}px`, width: `${i.w * s}px`, height: `${i.h * s}px` } }));
   }
   for (const side of ['left', 'right', 'both']) {
     if (!background.images[side]) continue;
     const i = backdrop(k, side), full = cover(i);
-    sheet.append(el('div', { className: 'ground', style: { left: `${i.x * s}px`, width: `${i.w * s}px`, opacity: i.opacity, overflow: 'hidden' } },
+    sheet.append(el('div', { className: 'ground', style: { left: `${i.x * s}px`, top: `${i.y * s}px`, width: `${i.w * s}px`, height: `${i.h * s}px`, opacity: i.opacity, overflow: 'hidden' } },
       el('img', { src: source(i.asset, size), alt: '', draggable: false, style: {
         width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px`, filter: tuned(i, Math.max(full.w, full.h) * s) } })));
   }
-  sheet.append(...list.map((i) => drawItem(i, s, size)));
+  sheet.append(...list.map((i) => drawItem(i, s, size, k)));
   for (const side of ['left', 'right']) {
     if (!hasSide(k, side)) sheet.append(el('div', { className: 'dead', textContent: size === 'preview' ? 'Inside of the cover\n(not printed)' : '', style: { [side]: 0, width: '50%', whiteSpace: 'pre' } }));
   }
@@ -259,6 +287,7 @@ function draw() {
   scale = Math.max(0.5, fit) * Number($('zoom').value);
   sheet = drawSheet(key, scale, 'preview');
   sheet.append(el('div', { className: 'fold', style: { left: '50%' } }));
+  sheet.append(el('div', { className: 'trim', style: { boxShadow: `0 0 0 ${bleed(key) * scale}px var(--cut)` } }));
   const m = 5 * scale;
   for (const side of ['left', 'right']) {
     if (hasSide(key, side)) sheet.append(el('div', { className: 'safe', style: {
@@ -442,9 +471,9 @@ function rotate(e, i) {
   }, (moved) => moved && commit());
 }
 function pan(e, i) {
-  const start = clone(i), full = cover(i);
+  const start = clone(i), frame = bled(i), full = cover(frame);
   track(e, (dx, dy) => {
-    const q = turned(dx, dy, -i.r), sx = i.w - full.w, sy = i.h - full.h;
+    const q = turned(dx, dy, -i.r), sx = frame.w - full.w, sy = frame.h - full.h;
     if (sx < -0.01) i.fx = clamp(start.fx + q.x / sx, 0, 1);
     if (sy < -0.01) i.fy = clamp(start.fy + q.y / sy, 0, 1);
     refresh([i]);
@@ -622,7 +651,8 @@ function paste(list, offset = 5) {
   commit();
 }
 function drawPanel() {
-  const panel = $('panel'), list = chosen();
+  const panel = $('panel'), list = chosen(), shown = panel.querySelector('.adjust');
+  if (shown) adjustOpen = shown.open;
   if (!list.length) return panel.replaceChildren(...pagePanel());
   const parts = [];
   if (list.length === 1) parts.push(...itemPanel(list[0]));
@@ -657,7 +687,7 @@ function adjustPanel(title, targets, hint) {
   };
   const paste = button('Paste', () => store(copied)), reset = button('Reset', () => store(null));
   paste.disabled = !copied; reset.disabled = !changed;
-  const node = el('details', { className: 'adjust', open: adjustOpen, ontoggle: () => { adjustOpen = node.open; } },
+  const node = el('details', { className: 'adjust', open: adjustOpen },
     el('summary', { textContent: changed ? `${title} (changed)` : title }),
     ...(hint ? [el('p', { textContent: hint })] : []), ...SLIDERS.map(slider),
     field('Black and white', 'checkbox', !!now.bw, (v) => set('bw', v)),
@@ -690,7 +720,7 @@ function itemPanel(i) {
     parts.push(el('h3', { textContent: art ? 'Artwork' : i.asset ? 'Photo' : 'Empty frame' }));
     if (art) parts.push(about(art));
     if (i.asset) {
-      const sharp = dpi(i);
+      const sharp = dpi(bled(i));
       if (sharp) parts.push(el('p', { className: sharp < 150 ? 'warn' : '', textContent: `${Math.round(sharp)} dpi${sharp < 150 ? ': may look blurry in print' : ''}` }));
       parts.push(field('Zoom', 'range', i.zoom, (v) => { i.zoom = v; }, { min: 1, max: 5, step: 0.01 }),
         field('Move across', 'range', i.fx, (v) => { i.fx = v; }, { min: 0, max: 1, step: 0.01 }),
@@ -758,7 +788,7 @@ function pagePanel() {
   wipe.disabled = !items().length;
   parts.push(wipe);
   if (key === 'cover') parts.push(el('p', { textContent: 'Back is at the left, front at the right, with the spine on the dashed line. Edit the spine text in Fotowelt.' }));
-  parts.push(el('p', { textContent: 'Keep text and faces inside the dotted line. Drag over empty space to select several items. Hold Alt to ignore snapping.' }));
+  parts.push(el('p', { textContent: 'Keep text and faces inside the dotted line. The page is cut (or the cover folded) on the red line; photos on it run on past it, so that no white edge is left. Drag over empty space to select several items. Hold Alt to ignore snapping.' }));
   return parts;
 }
 
@@ -1021,8 +1051,11 @@ $('export').onclick = guarded(async () => {
   $('exporting').showModal();
   try {
     while ($('exporting').open) {
-      const job = await api(path);
-      if (job.state === 'running') $('progress').textContent = job.total && job.done === job.total ? 'Writing the file…' : `Getting original photos: ${job.done} of ${job.total}`;
+      const job = await api(path).catch((e) => { if (e.status) throw e; return null; });
+      if (!job) $('progress').textContent = 'No connection, trying again…';
+      else if (job.state === 'none') await api(path, { method: 'POST' }); // the app was restarted: go on
+      else
+      if (job.state === 'running') $('progress').textContent = job.total && job.done === job.total ? 'Writing the file…' : `Preparing photos: ${job.done} of ${job.total}`;
       else {
         if (job.state !== 'ready') throw new Error(job.error || 'The export stopped');
         $('progress').textContent = 'Ready. Open the file in Pixum Fotowelt, check every page, and order there.';

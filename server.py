@@ -1,6 +1,7 @@
 """Album maker for Noodle Gallery / Immich: design freely, export a Pixum .mcfx."""
 import asyncio
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import sqlite3
 import tempfile
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
@@ -23,8 +25,8 @@ from lxml import etree
 from pydantic import BaseModel, Field
 
 import artwork
+import exporter
 import resize
-from exporter import build, printable
 from mcfx_writer import Album
 
 URL = os.environ.get('NOODLE_URL', '').rstrip('/')
@@ -115,6 +117,7 @@ class Photo(BaseModel):
 
 class Design(BaseModel):
     rev: int
+    by: str = Field('', max_length=40)  # the window that saves
     name: str = Field(min_length=1, max_length=200)
     photos: list[Photo] = Field([], max_length=10000)
     adjust: Adjust | None = None  # for every photo in the book
@@ -304,13 +307,35 @@ async def save(project: uuid.UUID, design: Design):
     # No await between load and store, so saves cannot interleave.
     folder = folder_of(project)
     data = load(folder)
-    if design.rev != data['rev']:
+    # Whoever saved last may save again: the answer to that save can have been lost.
+    if design.rev != data['rev'] and not (design.by and design.by == data.get('by')):
         raise HTTPException(409, 'This album was changed in another window')
     if set(design.spreads) != set(data['spreads']):
         raise HTTPException(400, 'The pages do not match this book')
     data.update(design.model_dump(mode='json'), rev=data['rev'] + 1, saved=time.time())
     store(folder, data)
     return {'rev': data['rev']}
+
+
+@app.post('/api/projects/{project}/copy')
+async def copy(project: uuid.UUID, design: Design):
+    """Keep a design that could not be saved, because another window changed the album."""
+    folder, made = folder_of(project), str(uuid.uuid4())
+    data, target = load(folder), DATA / 'projects' / made
+    if set(design.spreads) != set(data['spreads']):
+        raise HTTPException(400, 'The pages do not match this book')
+    target.mkdir()
+    try:
+        await asyncio.to_thread(shutil.copyfile, folder / 'template.mcfx',
+                                target / 'template.mcfx')
+        if (folder / 'art').exists():
+            await asyncio.to_thread(shutil.copytree, folder / 'art', target / 'art')
+        store(target, {**data, **design.model_dump(mode='json'), 'id': made, 'rev': 1,
+                       'name': f'{design.name[:190]} (copy)', 'saved': time.time()})
+    except BaseException:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
+    return {'id': made}
 
 
 @app.post('/api/projects/{project}/product')
@@ -349,6 +374,8 @@ async def change_product(project: uuid.UUID, request: Request, check: bool = Fal
 
 @app.delete('/api/projects/{project}')
 def delete(project: uuid.UUID):
+    if jobs.get(project, {}).get('state') == 'running':
+        raise HTTPException(409, 'This album is being exported. Wait until that is done')
     shutil.rmtree(folder_of(project))
     return {}
 
@@ -408,63 +435,122 @@ def show_art(project: uuid.UUID, key: uuid.UUID,
                         headers={'Cache-Control': 'private, max-age=31536000, immutable'})
 
 
-async def fetch(asset, folder, warnings):
-    """Download one original; fall back to Noodle's own rendering for RAW and the like."""
-    sources = [('original', {'edited': 'true'}),
-               ('thumbnail', {'size': 'fullsize', 'edited': 'true'}),
-               ('thumbnail', {'size': 'preview', 'edited': 'true'})]
-    raw = folder / f'{asset}.download'
-    for index, (kind, params) in enumerate(sources):
+async def prepare(asset, changes, work, prints, pool):
+    """Make the pictures of one photo, or reuse those of an earlier export.
+
+    Returns where they came from and {recipe: file}. Falls back to Noodle's own rendering for
+    RAW and for damaged files.
+    """
+    try:
+        version = _facts((await ask('GET', f'/assets/{asset}')).json())['version']
+    except (HTTPException, ValueError, AttributeError):
+        version = None  # not known, so do not reuse anything
+    for kind in ('original', 'fullsize'):
+        if version and (files := exporter.kept(prints, f'{asset}-{version}-{kind}', changes)):
+            return kind, files
+    raw, shaky = work / f'{asset}.download', ''
+    for kind in ('original', 'fullsize', 'preview'):
+        path = f'/assets/{asset}/{"original" if kind == "original" else "thumbnail"}'
+        params = {'edited': 'true', **({} if kind == 'original' else {'size': kind})}
         try:
-            async with noodle.stream('GET', f'/assets/{asset}/{kind}', params=params) as reply:
+            async with noodle.stream('GET', path, params=params) as reply:
                 reply.raise_for_status()
                 with open(raw, 'wb') as out:
                     async for chunk in reply.aiter_bytes():
                         out.write(chunk)
-            result = await asyncio.to_thread(printable, raw, folder, asset)
-        except Exception:  # unreadable or missing: try the next rendering
+        except httpx.HTTPError:
+            shaky = '-retry'  # may work next time, so do not reuse what comes instead
             continue
+        try:
+            return kind, await asyncio.get_running_loop().run_in_executor(
+                pool, exporter.finish, raw, changes, work, prints,
+                f'{asset}-{version}-{kind}{shaky}')
+        except Exception as error:  # unreadable: try the next rendering
+            if getattr(error, 'errno', None) == errno.ENOSPC:
+                raise
         finally:
             raw.unlink(missing_ok=True)
-        if index:
-            warnings.append('The original of a photo could not be used, so Noodle\'s '
-                            f'{params["size"]} version was: {asset}')
-        return result
-    return None
+    return None, {}
+
+
+def clean(folder):
+    """Remove what a stopped export left behind."""
+    for path in folder.glob('work-*'):
+        shutil.rmtree(path, ignore_errors=True)
+    for path in [*folder.glob('export.mcfx.part*'), folder / 'export.json']:
+        path.unlink(missing_ok=True)
+
+
+def problem(error):
+    while isinstance(error, ExceptionGroup):
+        error = error.exceptions[0]
+    if getattr(error, 'errno', None) == errno.ENOSPC or 'disk is full' in str(error):
+        return 'The disk of the server is full. Make room and export again'
+    return f'{type(error).__name__}: {error}'
 
 
 async def run_export(job, folder):
+    pool = ThreadPoolExecutor(exporter.workers())
+    work = None
     try:
         data = load(folder)
-        wanted = {item['asset'] for spread in data['spreads'].values()
-                  for item in spread['items'] if item['type'] == 'photo' and item['asset']}
-        wanted |= {image['asset'] for spread in data['spreads'].values()
-                   for image in spread['background'].get('images', {}).values()}
-        art = {r['id']: r for r in artwork.listing(folder / 'art') if r['id'] in wanted}
-        wanted -= set(art)
+        art = {r['id']: r for r in artwork.listing(folder / 'art')}
+        wanted = exporter.wanted(data, art)
+        art = {key: art[key] for key in wanted if key in art}
+        names = {p['id']: p['name'] for p in data['photos']}
         job['total'] = len(wanted)
-        with tempfile.TemporaryDirectory(dir=folder) as temp:
-            temp, limit = Path(temp), asyncio.Semaphore(4)
-            files = {key: artwork.file_of(folder / 'art', key) for key in art}
+        clean(folder)
+        work, prints = Path(tempfile.mkdtemp(prefix='work-', dir=folder)), folder / 'prints'
+        prints.mkdir(exist_ok=True)
+        limit, files = asyncio.Semaphore(pool._max_workers + 2), {}
 
-            async def one(asset):
-                async with limit:
-                    path = await fetch(asset, temp, job['warnings'])
-                if path:
-                    files[asset] = path
-                job['done'] += 1
+        async def one(asset, changes):
+            async with limit:
+                if asset in art:
+                    made = await asyncio.get_running_loop().run_in_executor(
+                        pool, exporter.decorate, artwork.file_of(folder / 'art', asset),
+                        changes, work, prints, f'{asset}-art')
+                else:
+                    kind, made = await prepare(asset, changes, work, prints, pool)
+                    if kind in ('fullsize', 'preview'):
+                        job['warnings'].append(
+                            f'The original of “{names.get(asset) or asset}” could not be used, '
+                            f"so Noodle's {kind} version was")
+            files.update({(asset, name): path for name, path in made.items()})
+            job['done'] += 1
 
-            await asyncio.gather(*map(one, wanted))
-            job['warnings'] += await asyncio.to_thread(
-                build, folder / 'template.mcfx', data, files, temp, folder / 'export.mcfx', art)
+        async with asyncio.TaskGroup() as group:
+            for asset, changes in wanted.items():
+                group.create_task(one(asset, changes))
+        job['warnings'] += await asyncio.to_thread(
+            exporter.build, folder / 'template.mcfx', data, files, work, work / 'export.mcfx', art)
+        (work / 'export.mcfx').replace(folder / 'export.mcfx')
         for image in art.values():
             if image['credit']:
                 job['warnings'].append(
                     f'Name the maker somewhere in the book: “{image["name"]}” by '
                     f'{image["by"] or "unknown"}, {image["license"]}, {image["page"]}')
+        used = set(files.values())
+        for path in prints.iterdir():
+            if path not in used:
+                path.unlink()
+        (folder / 'export.json').write_text(json.dumps({'warnings': job['warnings']}), 'utf-8')
         job['state'] = 'ready'
     except Exception as error:
-        job.update(state='failed', error=f'{type(error).__name__}: {error}')
+        job.update(state='failed', error=problem(error))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def status(project, folder):
+    """The running or last export; a finished one is remembered across restarts."""
+    job = jobs.get(project)
+    if not job and (folder / 'export.json').exists() and (folder / 'export.mcfx').exists():
+        job = {'state': 'ready', 'done': 0, 'total': 0,
+               **json.loads((folder / 'export.json').read_text('utf-8'))}
+    return job or {'state': 'none'}
 
 
 @app.post('/api/projects/{project}/export')
@@ -479,14 +565,13 @@ async def export(project: uuid.UUID):
 
 @app.get('/api/projects/{project}/export')
 def export_status(project: uuid.UUID):
-    job = jobs.get(project) or {'state': 'none'}
-    return {k: v for k, v in job.items() if k != 'task'}
+    return {k: v for k, v in status(project, folder_of(project)).items() if k != 'task'}
 
 
 @app.get('/api/projects/{project}/export.mcfx')
 def download(project: uuid.UUID):
     folder = folder_of(project)
-    if jobs.get(project, {}).get('state') != 'ready':
+    if status(project, folder)['state'] != 'ready':
         raise HTTPException(404, 'Export the album first')
     name = re.sub(r'[^\w .-]+', '_', load(folder)['name']).strip('. ') or 'album'
     return FileResponse(folder / 'export.mcfx', filename=f'{name}.mcfx',

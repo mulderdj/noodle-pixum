@@ -129,6 +129,7 @@ input[type=checkbox], input[type=range] { accent-color:var(--accent); padding:0 
 .dead { position:absolute; top:0; bottom:0; background:repeating-linear-gradient(45deg,#e4e8ee 0 8px,#eff2f6 8px 16px); display:grid; place-items:center; color:#5f6368; text-align:center }
 .fold, .safe, .guide, .trim { position:absolute; pointer-events:none }
 .fold { top:0; bottom:0; border-left:1px dashed #0005 }
+.spine { position:absolute; pointer-events:none; top:0; bottom:0; background:#5f63681f; border:dashed #0005; border-width:0 1px; box-sizing:border-box }
 .trim { inset:0; outline:1px solid #e5484d }
 .safe { border:1px dotted #0004 }
 .guide { background:#d6249f; z-index:5 }

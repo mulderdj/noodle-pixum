@@ -193,3 +193,47 @@ def test_many_pages_of_text_at_once(tmp_path):
                            for x, font in ((10, 'Georgia'), (110, 'Arial'), (300, 'Calibri'))]
     _, warnings = make(data, tmp_path)
     assert warnings == [] and (tmp_path / 'export.zip').exists()
+
+
+@pytest.mark.parametrize('shop', ['photoweb', 'own'])
+def test_bleed_at_the_fold(tmp_path, shop):
+    data = album(shop)
+    data['print'].update(cover='ends', inner=True, bleed=3)
+    spreads, last = data['spreads'], str(BOOK['pages'])
+    path = photo(tmp_path / 'navy.jpg', (2900, 2100))
+    spreads['0']['items'] = [item('photo', asset='navy', x=280, y=0, w=280, h=210)]
+    spreads[last]['background']['left'] = '#00ff00'
+    spreads['2']['background'].update(left='#ff0000', right='#0000ff')
+    spreads['2']['items'] = [item('shape', color='#ffff00', x=200, y=50, w=160, h=50),
+                             item('shape', color='#00ffff', x=279.8, y=150, w=50, h=50,
+                                  borderWidth=5, borderColor='#ff00ff')]
+    spreads['cover']['items'] = [item('shape', color='#ff0000', x=0, y=0, w=280, h=210),
+                                 item('shape', color='#0000ff', x=290, y=0, w=280, h=210)]
+    made = pages(data, tmp_path, navy=path)
+
+    def color(name, x, y):
+        picture = made[name]
+        found = picture.getpixel((min(picture.width - 1, round(x * picture.width / 286)),
+                                  round((y + 3) * picture.height / 216)))
+        return ''.join('01'[v > 128] for v in found)
+    assert made['001'].size == (3378, 2551)
+    assert made['001'].getpixel((0, 1000)) == pytest.approx((0, 0, 128), abs=6)
+    assert color(f'{int(last):03}', 286, 100) == '010'
+    assert color('002', 286, 20) == '100' and color('003', 0, 20) == '001'  # each its own colour
+    assert color('002', 286, 75) == color('003', 0, 75) == '110'  # what crosses the fold goes on
+    assert color('003', 0, 175) == '011'
+    assert color('002', 281, 175) == '101'  # the border of the neighbour reaches over the fold ...
+    assert color('002', 285, 175) == '100'  # ... but not into the bleed
+    assert color('cover-back', 286, 100) == '100' and color('cover-front', 0, 100) == '001'
+
+
+def test_cover_pages_are_centred(tmp_path):
+    data = album('photobox')
+    data['spreads']['cover']['items'] = [
+        item('shape', color='#000000', x=290 + 90, y=50, w=100, h=100),
+        item('shape', color='#000000', x=90, y=50, w=100, h=100)]
+    made = pages(data, tmp_path)
+    for name in ('cover-front', 'cover-back'):
+        left, _, right, _ = made[name].convert('L').point(lambda v: 255 * (v < 128)).getbbox()
+        bleed = made[name].width - (left + right)
+        assert abs(bleed) <= data['print']['bleed'] * 300 / 25.4 + 2

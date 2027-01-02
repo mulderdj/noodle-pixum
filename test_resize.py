@@ -59,3 +59,23 @@ def test_fewer_and_more_pages():
 def test_every_spread_exists(pages):
     result, _ = resize.fit(book(), OLD, {**OLD, 'pages': pages})
     assert set(result) == {'cover', *map(str, range(0, pages + 1, 2))}
+
+
+def test_cover_keeps_its_parts_when_the_spine_grows():
+    old = {**OLD, 'coverWidth': 410, 'coverHeight': 300}
+    parts = [item(x=100, w=100), item(x=210, w=200, h=300), item(w=410, h=300), item(w=205, h=300),
+             item('text', x=105, w=200, h=8, y=146, r=90), item(x=250, w=40, r=45),
+             item(x=300, w=100, asset='art')]
+    grown = resize.fit(book(scover={'items': parts}), old, {**old, 'coverWidth': 430})[0]['cover']
+    back, front, whole, half, spine, turned, art = grown['items']
+    assert (back['x'], back['w']) == (100, 100)
+    assert (front['x'], front['w']) == (230, 200)
+    assert (whole['x'], whole['w']) == (0, 430)
+    assert (half['x'], half['w']) == (0, 215)
+    assert spine['x'] + spine['w'] / 2 == 215 and spine['w'] == 200 and spine['size'] == 20
+    assert (turned['x'], turned['w']) == (270, 40) and (art['x'], art['w']) == (320, 100)
+    thin = resize.fit(book(scover={'items': parts}), old, {**old, 'coverWidth': 400})[0]['cover']
+    assert (thin['items'][1]['x'], thin['items'][4]['x'] + 100) == (200, 200)
+    guides = {'pages': {'x': [], 'y': []}, 'cover': {'x': [200, 210, 410], 'y': [150]}}
+    assert resize.helpers({'guides': guides, 'styles': []}, old, {**old, 'coverWidth': 430})[
+        'guides']['cover'] == {'x': [200, 230, 430], 'y': [150]}

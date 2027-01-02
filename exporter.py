@@ -9,6 +9,7 @@ from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
 
 import adjust
+from geometry import bled_box
 
 register_heif_opener()
 Image.MAX_IMAGE_PIXELS = 300_000_000
@@ -142,20 +143,6 @@ def decorate(source, changes, work, prints, stem):
     return made
 
 
-def _bled(box, sheet, bleed):
-    """Let a box that lies on the edge of the sheet run on past it, where the printer cuts.
-
-    static/app.js shows the same.
-    """
-    x, y, width, height = box
-    sides = []
-    for start, end, size in ((x, x + width, sheet[0]), (y, y + height, sheet[1])):
-        sides.append((-bleed if -bleed <= start <= .5 else start,
-                      size + bleed if size - .5 <= end <= size + bleed else end))
-    (left, right), (top, bottom) = sides
-    return left, top, right - left, bottom - top
-
-
 def build(album, project, prints, folder, output, artwork=(), bleeds=(PAGE_BLEED, COVER_BLEED)):
     """Fill and save `album`, a mcfx_writer.Album or pdf_writer.Sheets.
 
@@ -191,7 +178,7 @@ def build(album, project, prints, folder, output, artwork=(), bleeds=(PAGE_BLEED
         for side, x, width, height in halves:
             color = spread['background'].get(side)
             if color:
-                box = _bled((x, 0, width, height), sheet, bleed)
+                box = bled_box((x, 0, width, height), sheet, bleed)
                 album.add_photo(page, swatch(folder, color, *box[2:]), *box, z=z)
                 z += 1
         images = spread['background'].get('images', {})
@@ -206,7 +193,7 @@ def build(album, project, prints, folder, output, artwork=(), bleeds=(PAGE_BLEED
                 warn(f'the background image{named(image)} is missing')
                 continue
             x, width, height = places[side]
-            dpi = album.add_photo(page, path, *_bled((x, 0, width, height), sheet, bleed),
+            dpi = album.add_photo(page, path, *bled_box((x, 0, width, height), sheet, bleed),
                                   enhance=not change,
                                   focus=(image['fx'], image['fy']), zoom=image['zoom'],
                                   opacity=image['opacity'], z=z)
@@ -223,7 +210,7 @@ def build(album, project, prints, folder, output, artwork=(), bleeds=(PAGE_BLEED
             box = (item['x'], item['y'], item['w'], item['h'])
             rotation = item['r'] % 360
             if item['type'] != 'text' and not rotation and not item['radius']:
-                box = _bled(box, sheet, bleed)
+                box = bled_box(box, sheet, bleed)
             if item['type'] == 'text':
                 if item['text'].strip():
                     if album.add_text(page, item['text'], *box, font=item['font'],

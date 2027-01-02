@@ -185,9 +185,22 @@ def test_export_for_another_shop(client, project, monkeypatch):
                             'format', 'layout', 'cover', 'inner', 'bleed', 'coverBleed')}}
     client.put(url, json=project).raise_for_status()
     assert client.get(url).json()['print'] == project['print']
+    project['spreads']['2']['items'][1].update(text='Rome \U0010fffd')
+    project['spreads']['4']['items'] = [item('text', text='word ' * 400),
+                                        item('text', text='Fits'), item('photo')]
+    project['spreads']['4']['background']['images'] = {'left': {'asset': JPEG, 'zoom': 2}}
+    project['photos'] = [{'id': JPEG, 'name': 'a.jpg', 'w': 3000, 'h': 2000, 'taken': ''}]
+    client.put(url, json={**project, 'rev': 2}).raise_for_status()
+    found = client.get(f'{url}/preflight').json()
+    low, text = (i['id'] for i in project['spreads']['2']['items'])
+    assert found['texts'] == [
+        {'page': '2', 'item': text, 'unknown': 1, 'full': False},
+        {'page': '4', 'item': project['spreads']['4']['items'][0]['id'], 'unknown': 0, 'full': True}]
+    assert [(d.get('item'), d.get('side'), round(d['dpi'])) for d in found['dpi']] == [
+        (low, None, 76), (None, 'left', 28)]
     job = export(client, url)
     assert job['state'] == 'ready' and job['files'] == ['.pdf', '-cover.pdf'], job
-    assert any('dpi' in w['text'] and not w['known'] for w in job['warnings'])
+    assert any('only 76 dpi' in w['text'] for w in job['warnings'])
     assert client.get(f'{url}/export.pdf').content[:5] == b'%PDF-'
     reply = client.get(f'{url}/export-cover.pdf')
     assert reply.content[:5] == b'%PDF-' and '-cover.pdf' in reply.headers['content-disposition']
@@ -196,7 +209,8 @@ def test_export_for_another_shop(client, project, monkeypatch):
     assert client.get(f'{url}/export').json()['files'] == job['files']
 
     project['print'] = None
-    client.put(url, json={**project, 'rev': 2}).raise_for_status()
+    client.put(url, json={**project, 'rev': 3}).raise_for_status()
+    assert client.get(f'{url}/preflight').json() == {'texts': [], 'dpi': []}
     monkeypatch.setitem(server.jobs, uuid.UUID(project['id']), {'state': 'running', 'shop': 'saal'})
     assert client.post(f'{url}/export').status_code == 409
     server.jobs.clear()
@@ -587,7 +601,10 @@ def test_change_product(client, project, tmp_path):
     art = client.post(f'{url}/art', content=picture('PNG')).json()['id']
     project['spreads']['2']['items'] = [item('photo', asset=JPEG, x=0, y=0), item('photo', asset=art)]
     project['spreads']['24']['items'] = [item('text', text='Bye')]
-    client.put(url, json=project)
+    project['print'] = {'shop': 'own', 'format': 'pdf', 'layout': 'single', 'cover': 'none',
+                        'inner': True, 'width': 200, 'height': 200, 'bleed': 3, 'coverBleed': 3,
+                        'coverWidth': 400, 'coverHeight': 200}
+    client.put(url, json=project).raise_for_status()
     before = client.get(url).json()
     small = other_book(tmp_path / 'small.mcfx', 102.5, 135, 20)
 
@@ -600,7 +617,7 @@ def test_change_product(client, project, tmp_path):
     made = client.post(f'{url}/product?drop=true', content=small).json()['id']
     assert client.get(url).json() == before
     copy = client.get(f'/api/projects/{made}').json()
-    assert copy['spreads']['2']['items'][0]['w'] == 45 and copy['art'][0]['id'] == art
+    assert copy['print'] is None and copy['spreads']['2']['items'][0]['w'] == 45 and copy['art'][0]['id'] == art
     assert client.put(f'/api/projects/{made}', json=copy).status_code == 200
     client.post(f'/api/projects/{made}/export')
     while (job := client.get(f'/api/projects/{made}/export').json())['state'] == 'running':

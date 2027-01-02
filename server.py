@@ -76,7 +76,7 @@ def too_many(what, visitor, count=False, limit=20, seconds=60):
 
 
 # What the shared page needs, besides its own addresses. There is nothing private in these.
-PUBLIC = re.compile(r'/(?:style\.css|view\.js|draw\.js|adjust\.js|'
+PUBLIC = re.compile(r'/(?:style\.css|view\.js|draw\.js|adjust\.js|geometry\.js|'
                     r'fonts/[\w-]+\.woff2|fonts/print/[\w-]+\.ttf)')
 
 Color = Annotated[str, Field(pattern=r'^#[0-9a-fA-F]{6}$')]
@@ -555,6 +555,7 @@ async def change_product(project: uuid.UUID, request: Request, check: bool = Fal
             await asyncio.to_thread(shutil.copytree, folder / 'art', target / 'art')
         store(target, {**data, 'id': made, 'name': f'{data["name"][:180]} (new product)',
                        'rev': 1, 'saved': time.time(), 'book': book, 'spreads': spreads,
+                       'print': None,  # the new book is one of Pixum
                        **resize.helpers(data, data['book'], book)})
     except BaseException:
         shutil.rmtree(target, ignore_errors=True)
@@ -956,6 +957,16 @@ async def light(project: uuid.UUID):
             if (hit := lost.get((use['asset'], name)))]
 
 
+@app.get('/api/projects/{project}/preflight')
+def preflight(project: uuid.UUID):
+    """How the album turns out at the shop it is for. Nothing to tell for Pixum."""
+    folder = folder_of(project)
+    data = load(folder)
+    if not data.get('print'):
+        return {'texts': [], 'dpi': []}
+    return pdf_writer.inspect(data, {r['id']: r for r in artwork.listing(folder / 'art')})
+
+
 ENDINGS = '.mcfx', '.pdf', '-cover.pdf', '.zip'  # of the files an export can make
 
 
@@ -1012,8 +1023,6 @@ def write(folder, data, files, work, art):
         return exporter.build(album, data, files, work, work / 'export.mcfx', art), ['.mcfx']
     sheets = pdf_writer.Sheets(data, work, exporter.workers())
     warnings = exporter.build(sheets, data, files, work, work / 'export', art, sheets.bleeds)
-    if data['larger']:  # the editor judged the photos at the smaller size of the album
-        warnings = [{**w, 'known': w['known'] and 'dpi' not in w['text']} for w in warnings]
     return [{'text': note} for note in sheets.notes] + warnings, sheets.files
 
 

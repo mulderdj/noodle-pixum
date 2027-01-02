@@ -2,11 +2,30 @@
 import copy
 from math import cos, hypot, radians, sin
 
+from geometry import bounds, cover_zones
 
-def _fit_item(item, sx, sy, page_width, page_height, is_art, exact=False):
+
+def _across_cover(old, new):
+    """Where a place on the old cover ends up on the new one: the back, the spine and the front
+    each get their own scale, so that nothing moves onto the spine when its width changes."""
+    (_, a), (_, b), (_, c) = cover_zones(old)
+    (_, d), (_, e), (_, f) = cover_zones(new)
+
+    def place(x):
+        if x <= a:
+            return x * d / a
+        return d + (x - a) * (e - d) / (b - a) if x < b else e + (x - b) * (f - e) / (c - b)
+    return place
+
+
+def _fit_item(item, sx, sy, page_width, page_height, is_art, exact=False, place=None):
     """Scale one item in place; `page_width` and `page_height` are the old ones."""
+    across, down = (item['x'] + item['w'] / 2) * sx, item['y'] + item['h'] / 2
+    if place:
+        left, right = bounds([item[n] for n in 'xywh'], item['r'])
+        across = (place(left) + place(right)) / 2
+        sx = max(.1, (place(right) - place(left)) / (right - left))  # a new book can have no spine
     both = min(sx, sy)
-    across, down = item['x'] + item['w'] / 2, item['y'] + item['h'] / 2
     spans = item['w'] >= .95 * page_width or item['h'] >= .95 * page_height
     if is_art and not spans:
         wider = taller = both  # clipart keeps its shape; a photo is cropped to its new frame
@@ -15,7 +34,7 @@ def _fit_item(item, sx, sy, page_width, page_height, is_art, exact=False):
         wider = hypot(cos(turn) * sx, sin(turn) * sy)
         taller = hypot(sin(turn) * sx, cos(turn) * sy)
     item['w'], item['h'] = max(1, item['w'] * wider), max(1, item['h'] * taller)
-    item['x'], item['y'] = across * sx - item['w'] / 2, down * sy - item['h'] / 2
+    item['x'], item['y'] = across - item['w'] / 2, down * sy - item['h'] / 2
     for name in ('x', 'y', 'w', 'h'):
         item[name] = round(item[name], 2)
     if item['type'] == 'text':
@@ -57,12 +76,11 @@ def fit(spreads, old, new, artwork=(), exact=False):
     for key, spread in result.items():
         name = ('coverWidth', 'coverHeight') if key == 'cover' else ('width', 'height')
         sx, sy = (new[n] / old[n] for n in name)
-        if (sx, sy) == (1, 1):
+        if (sx, sy) == (1, 1) and (key != 'cover' or old['width'] == new['width']):
             continue
-        width = old['coverWidth'] / 2 if key == 'cover' else old['width']
         for item in spread['items']:
-            _fit_item(item, sx, sy, width, old[name[1]], item.get('asset') in artwork,
-                      exact)
+            _fit_item(item, sx, sy, old['width'], old[name[1]], item.get('asset') in artwork,
+                      exact, _across_cover(old, new) if key == 'cover' else None)
     return result, lost
 
 
@@ -71,7 +89,9 @@ def helpers(data, old, new):
     guides, styles = copy.deepcopy(data.get('guides')), copy.deepcopy(data.get('styles'))
     for key, width, height in (('pages', 'width', 'height'), ('cover', 'coverWidth', 'coverHeight')):
         for axis, name in (('x', width), ('y', height)) if guides else ():
-            guides[key][axis] = [round(v * new[name] / old[name], 2) for v in guides[key][axis]]
+            place = _across_cover(old, new) if name == 'coverWidth' else \
+                lambda v, name=name: v * new[name] / old[name]
+            guides[key][axis] = [round(place(v), 2) for v in guides[key][axis]]
     both = min(new['width'] / old['width'], new['height'] / old['height'])
     for style in styles or []:
         style['size'] = min(400, max(4, round(style['size'] * both)))

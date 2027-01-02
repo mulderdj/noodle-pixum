@@ -1,5 +1,6 @@
 /* Draws the pages of an album, for the editor (app.js) and the shared page (view.js). */
 import { combine, filter } from './adjust.js';
+import { bledBox, pageArea } from './geometry.js';
 
 export const el = (tag, props = {}, ...kids) => {
   const node = document.createElement(tag);
@@ -25,10 +26,7 @@ export function artist({ album, page = () => '0', source, resized }) {
   /* The inside of the cover is not printed: no left half on the first spread, no right half on the last. */
   const hasSide = (k, side) => k === 'cover' || (side === 'left' ? k !== '0' : Number(k) + 1 <= album().book.pages);
 
-  function area(k, side) {
-    const { w, h } = sheetSize(k);
-    return side === 'both' ? { x: 0, y: 0, w, h } : { x: side === 'left' ? 0 : w / 2, y: 0, w: w / 2, h };
-  }
+  const area = (k, side) => pageArea(album().book, k, side);
   const order = () => ['cover', ...Object.keys(album().spreads).filter((k) => k !== 'cover').sort((a, b) => a - b)];
   function label(k) {
     if (k === 'cover') return 'Cover';
@@ -43,7 +41,6 @@ export function artist({ album, page = () => '0', source, resized }) {
   /* Size of the full photo behind its frame, in mm. */
   const cover = (i) => { const a = aspect(i.asset), w = Math.max(i.w, i.h * a) * i.zoom; return { w, h: w / a }; };
 
-  /* What lies on the edge of the sheet runs on past it, because the printer cuts there. exporter.py does the same. */
   const bleed = (k) => {
     const print = album().print;
     if (print) return k === 'cover' && print.cover === 'apart' ? print.coverBleed : print.bleed;
@@ -51,10 +48,7 @@ export function artist({ album, page = () => '0', source, resized }) {
   };
   function bled(i, k = page()) {
     if (i.type === 'text' || i.r % 360 || i.radius) return i;
-    const size = sheetSize(k), by = bleed(k);
-    const from = (v) => (v >= -by && v <= 0.5 ? -by : v), to = (v, edge) => (v >= edge - 0.5 && v <= edge + by ? edge + by : v);
-    const x = from(i.x), y = from(i.y);
-    return { ...i, x, y, w: to(i.x + i.w, size.w) - x, h: to(i.y + i.h, size.h) - y };
+    return { ...i, ...bledBox(i, sheetSize(k), bleed(k)) };
   }
   /* A background image together with the box it fills. */
   const backdrop = (k, side) => ({ ...bled({ ...area(k, side), r: 0 }, k), ...album().spreads[k].background.images[side] });

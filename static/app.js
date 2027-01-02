@@ -1,5 +1,6 @@
 import { SLIDERS, combine, tidy } from './adjust.js';
 import { PRINTED, artist, el } from './draw.js';
+import { faceMetrics, foldOf, textZones } from './geometry.js';
 import { GAP, MARGIN, arrangements, chapters, divide, focus, share } from './layouts.js';
 
 const $ = (id) => document.getElementById(id);
@@ -231,27 +232,31 @@ async function knowPhotos() {
 
 /* ---------- Faces ---------- */
 const facesOf = (i) => (i.asset && details.get(i.asset)?.faces) || [];
-/* Where each face lands on the sheet, in mm, and how much of it is inside the frame. */
+/* The part of a sheet that stays when it is cut. The inside of the cover is not printed. */
+function kept(k) {
+  const { w, h } = sheetSize(k), x = hasSide(k, 'left') ? 0 : w / 2;
+  return { x, y: 0, w: (hasSide(k, 'right') ? w : w / 2) - x, h };
+}
 function facesIn(i, k) {
-  const f = bled(i, k), full = cover(f), x = f.x + (f.w - full.w) * i.fx, y = f.y + (f.h - full.h) * i.fy;
-  const part = (a, b, lo, hi) => Math.max(0, Math.min(b, hi) - Math.max(a, lo)) / (b - a);
-  return facesOf(i).map(([x1, y1, x2, y2]) => {
-    const [a, b, c, d] = [x + x1 * full.w, y + y1 * full.h, x + x2 * full.w, y + y2 * full.h];
-    return { x: a, r: c, seen: part(a, c, f.x, f.x + f.w) * part(b, d, f.y, f.y + f.h) };
-  });
+  const f = bled(i, k);
+  return faceMetrics(facesOf(i), f, cover(f), kept(k), foldOf(project.book, k));
 }
 /* A better place for a photo of which faces are cut off, if there is one. */
 function better(i, k) {
   if (facesIn(i, k).every((f) => f.seen > 0.98)) return null;
-  const f = bled(i, k), full = cover(f), to = focus(facesOf(i), f.w / full.w, f.h / full.h);
+  const f = bled(i, k), full = cover(f), stays = kept(k), to = {};
+  const window = i.r % 360 ? f : { x: Math.max(f.x, stays.x), y: Math.max(f.y, stays.y), r: Math.min(f.x + f.w, stays.x + stays.w), b: Math.min(f.y + f.h, stays.y + stays.h) };
+  const w = (window.r ?? f.x + f.w) - window.x, h = (window.b ?? f.y + f.h) - window.y;
+  const wish = focus(facesOf(i), w / full.w, h / full.h); // for what is left after cutting; the frame itself is larger
+  for (const [name, side, at, size] of [['fx', 'w', 'x', w], ['fy', 'h', 'y', h]]) {
+    const play = full[side] - f[side];
+    to[name] = play < 0.01 ? 0.5 : clamp((wish[name] * (full[side] - size) - (window[at] - f[at])) / play, 0, 1);
+  }
   const total = (n) => facesIn(n, k).reduce((sum, x) => sum + x.seen, 0);
   return total({ ...i, ...to }) > total(i) + 0.02 ? to : null;
 }
 const keepFaces = (i, k = key) => Object.assign(i, better(i, k));
-const onFold = (i, k) => {
-  const middle = sheetSize(k).w / 2;
-  return i.r % 360 === 0 && facesIn(i, k).some((f) => f.seen > 0.5 && f.x < middle - 1 && f.r > middle + 1);
-};
+const onFold = (i, k) => facesIn(i, k).some((f) => f.fold);
 const allPhotos = () => order().flatMap((k) => project.spreads[k].items.filter((i) => i.type === 'photo' && i.asset).map((i) => [i, k]));
 
 /* ---------- Words from the photos ---------- */
@@ -268,9 +273,9 @@ function wordsFor(asset) {
 const styled = (id) => { const s = project.styles.find((n) => n.id === id) || STYLES.find((n) => n.id === id); return { ...lookOf(s), style: project.styles.includes(s) ? id : null }; };
 /* Put a caption under a photo. Where there is no room, the photo gets a little lower. */
 function caption(i, text) {
-  const { w, h } = sheetSize(), middle = w / 2, left = middle - i.x, right = i.x + i.w - middle;
+  const { w, h } = sheetSize(), [lo, hi] = foldOf(project.book, key), left = lo - i.x, right = i.x + i.w - hi;
   let from = Math.max(i.x, 5), to = Math.min(i.x + i.w, w - 5);
-  if (left > 1 && right > 1) { if (left > right) to = Math.min(to, middle - 5); else from = Math.max(from, middle + 5); }
+  if (left > 1 && right > 1) { if (left > right) to = Math.min(to, lo - 5); else from = Math.max(from, hi + 5); }
   const t = { ...makeText({ x: round(from), y: 0, w: round(to - from), h: 1 }), ...styled('caption'), text };
   const line = t.size * 25.4 / 72 * 1.2;
   for (let n = 1; n <= 4; n++) { t.h = round(line * n + 0.5); if (!overflows(t)) break; }
@@ -315,12 +320,14 @@ function draw() {
   const fit = Math.min((stage.clientWidth - 76) / w, (stage.clientHeight - 76) / h);
   scale = Math.max(0.5, fit) * Number($('zoom').value);
   sheet = drawSheet(key, scale, 'preview');
-  sheet.append(el('div', { className: 'fold', style: { left: '50%' } }));
+  const [lo, hi] = foldOf(project.book, key);
+  sheet.append(el('div', { className: hi - lo > 0.5 ? 'spine' : 'fold', style: { left: `${lo * scale}px`, width: `${(hi - lo) * scale}px` } }));
   sheet.append(el('div', { className: 'trim', style: { boxShadow: `0 0 0 ${bleed(key) * scale}px var(--cut)` } }));
   const m = safe() * scale;
   for (const side of ['left', 'right']) {
+    const space = area(key, side);
     if (hasSide(key, side)) sheet.append(el('div', { className: 'safe', style: {
-      left: side === 'left' ? `${m}px` : `calc(50% + ${m}px)`, width: `calc(50% - ${2 * m}px)`, top: `${m}px`, bottom: `${m}px` } }));
+      left: `${space.x * scale + m}px`, width: `${space.w * scale - 2 * m}px`, top: `${m}px`, bottom: `${m}px` } }));
   }
   overlay = el('div');
   sheet.append(overlay, ruler('x'), ruler('y'));
@@ -456,7 +463,8 @@ function union(list) {
   return { x: Math.min(...all.map((b) => b.x)), y: Math.min(...all.map((b) => b.y)), r: Math.max(...all.map((b) => b.r)), b: Math.max(...all.map((b) => b.b)) };
 }
 function snapLines(except, own = true) {
-  const { w, h } = sheetSize(), x = [0, 5, w / 4, w / 2 - 5, w / 2, w / 2 + 5, w * 3 / 4, w - 5, w], y = [0, 5, h / 2, h - 5, h];
+  const { w, h } = sheetSize(), [lo, hi] = foldOf(project.book, key);
+  const x = [0, 5, lo / 2, lo - 5, lo, w / 2, hi, hi + 5, (hi + w) / 2, w - 5, w], y = [0, 5, h / 2, h - 5, h];
   if (own) { x.push(...guides().x); y.push(...guides().y); }
   for (const i of items()) {
     if (except.has(i.id)) continue;
@@ -570,8 +578,8 @@ $('stage').addEventListener('wheel', (e) => {
 /* ---------- Adding ---------- */
 const freeSide = () => (hasSide(key, 'left') && key !== 'cover' ? 'left' : 'right');
 function centre(w, h) {
-  const size = sheetSize(), middle = size.w * (freeSide() === 'left' ? 0.25 : 0.75);
-  return { x: round(middle - w / 2), y: round((size.h - h) / 2), w: round(w), h: round(h) };
+  const space = area(key, freeSide());
+  return { x: round(space.x + (space.w - w) / 2), y: round((space.h - h) / 2), w: round(w), h: round(h) };
 }
 function add(item) { items().push(item); selected = new Set([item.id]); cropping = null; commit(); }
 function placePhoto(asset, at, target) {
@@ -1367,25 +1375,33 @@ function overflows(i) {
 }
 const title = (k) => (k === 'cover' ? 'Cover' : `Page${label(k).includes('–') ? 's' : ''} ${label(k)}`);
 const nameOf = (asset) => (info(asset)?.name ? `“${info(asset).name}”` : 'a photo');
-function problems(light = []) {
-  const found = [], blank = [], credits = new Map(), first = new Map();
+/* `shop` tells how it turns out in another shop: see /preflight. */
+function problems(light = [], shop = { texts: [], dpi: [] }) {
+  const found = [], blank = [], credits = new Map(), first = new Map(), texts = new Map(shop.texts.map((t) => [t.item, t]));
   for (const k of order()) {
     const { items: list, background } = project.spreads[k], size = sheetSize(k);
     const add = (text, item) => found.push({ text: `${title(k)}: ${text}`, page: k, item });
-    const picture = (i, name, item) => {
-      const sharp = dpi(i), art = artwork(i.asset);
+    const picture = (i, name, item, side) => {
+      const sharp = shop.dpi.find((d) => d.page === k && (item ? d.item === item : d.side === side))?.dpi ?? dpi(i), art = artwork(i.asset);
       if (lost.has(i.asset)) add(`${name} is no longer in Noodle`, item);
       else if (sharp && sharp < 150) add(`${name} prints at only ${Math.round(sharp)} dpi and may look blurry`, item);
       if (art?.credit && !credits.has(art.id)) credits.set(art.id, { text: `Name the maker somewhere in the book: “${art.name}” by ${art.by || 'unknown'}, ${art.license}, ${art.page}`, page: k, item });
     };
-    for (const [side, image] of Object.entries(background.images)) picture(backdrop(k, side), 'the background image');
+    const people = (i, name, item) => {
+      const faces = facesIn(i, k);
+      if (faces.some((f) => f.seen > 0.1 && f.seen < 0.85)) add(`a face in ${name} is cut off`, item);
+      if (faces.some((f) => f.fold)) add(`a face in ${name} is on the ${k === 'cover' ? 'spine' : 'fold'}`, item);
+    };
+    for (const side of Object.keys(background.images)) {
+      picture(backdrop(k, side), 'the background image', undefined, side);
+      people(backdrop(k, side), 'the background image');
+    }
     for (const i of list) {
       if (i.type === 'photo' && !i.asset) add('an empty photo frame will be left out', i.id);
       else if (i.type === 'photo') {
-        const name = nameOf(i.asset), faces = facesIn(i, k);
+        const name = nameOf(i.asset);
         picture(bled(i, k), name, i.id);
-        if (faces.some((f) => f.seen > 0.1 && f.seen < 0.85)) add(`a face in ${name} is cut off`, i.id);
-        if (onFold(i, k)) add(`a face in ${name} is on the ${k === 'cover' ? 'spine' : 'fold'}`, i.id);
+        people(i, name, i.id);
         // The cover often repeats a photo from the book, and artwork is meant to be repeated.
         if (k !== 'cover' && !artwork(i.asset)) {
           if (first.has(i.asset)) add(first.get(i.asset) === k ? `${name} is used twice` : `${name} is also on ${title(first.get(i.asset)).toLowerCase()}`, i.id);
@@ -1393,13 +1409,13 @@ function problems(light = []) {
         }
       }
       else if (i.type === 'text' && i.text.trim()) {
-        const b = bounds(i), name = `the text “${i.text.trim().slice(0, 30)}”`;
+        const name = `the text “${i.text.trim().slice(0, 30)}”`, fold = k === 'cover' ? 'spine' : 'fold', printed = texts.get(i.id);
         if (i.text === 'Your text' || i.text === 'Caption') add(`${name} is still the example`, i.id);
-        if (overflows(i)) add(`${name} does not fit in its box`, i.id);
-        const edge = safe() - 0.1;
+        if (overflows(i) || printed?.full) add(`${name} does not fit in its box`, i.id);
+        if (printed?.unknown) add(`${name} has characters that cannot be printed`, i.id);
         if (project.print && !PRINTED[i.font]) add(`${name} is in ${i.font}, which cannot go into the file, so it prints in Liberation Sans`, i.id);
-        if (b.x < edge || b.y < edge || b.r > size.w - edge || b.b > size.h - edge) add(`${name} is too close to the edge`, i.id);
-        else if (b.x < size.w / 2 - 0.1 && b.r > size.w / 2 + 0.1) add(`${name} runs across the ${k === 'cover' ? 'spine' : 'fold'}`, i.id);
+        const wrong = { edge: 'is too close to the edge', near: `is too close to the ${fold}`, across: `runs across the ${fold}` };
+        for (const zone of textZones(bounds(i), size, foldOf(project.book, k), safe())) add(`${name} ${wrong[zone]}`, i.id);
       }
     }
     for (const side of k === 'cover' ? ['both'] : ['left', 'right'].filter((n) => hasSide(k, n))) {
@@ -1497,9 +1513,9 @@ const askExport = guarded(async () => {
   if (!$('exporting').open) $('exporting').showModal();
   const turn = exportTurn += 1;
   await flush();
-  const [light] = await Promise.all([api(`projects/${project.id}/light`).catch(() => []), knowPhotos(), loadFonts()]);
+  const [light, shop] = await Promise.all([api(`projects/${project.id}/light`).catch(() => []), api(`projects/${project.id}/preflight`).catch(() => undefined), knowPhotos(), loadFonts()]);
   if (mine !== project || turn !== exportTurn || !$('exporting').open) return;
-  const found = problems(light);
+  const found = problems(light, shop);
   $('progress').textContent = found.length ? `${found.length} thing${found.length > 1 ? 's' : ''} to check first. Click one to go to it.` : 'The check found no problems.';
   showProblems(found);
 });

@@ -1,0 +1,33 @@
+{
+  "manifest_version": "0.3",
+  "name": "album-maker",
+  "display_name": "Album maker",
+  "version": "1.0.0",
+  "description": "Let Claude arrange the pages of your photo albums, always in a copy.",
+  "author": { "name": "mulderdj", "url": "https://github.com/mulderdj/noodle-pixum" },
+  "license": "MIT",
+  "server": {
+    "type": "node",
+    "entry_point": "claude/server.mjs",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/claude/server.mjs"],
+      "env": { "ALBUM_URL": "${user_config.url}", "ALBUM_KEY": "${user_config.key}" }
+    }
+  },
+  "user_config": {
+    "url": {
+      "type": "string",
+      "title": "Address of your album app",
+      "description": "As you open it in the browser on this computer",
+      "required": true
+    },
+    "key": {
+      "type": "string",
+      "title": "Key for Claude",
+      "description": "Make one in the Claude window of an album",
+      "sensitive": true,
+      "required": true
+    }
+  }
+}

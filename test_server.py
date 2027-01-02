@@ -897,3 +897,95 @@ def test_how_long_browsers_keep_pictures(client, project, monkeypatch):
     assert kept(photo, v='1', size='thumbnail') == kept(photo, v='1') == 'private, max-age=86400'
     assert asked == ['thumbnail', 'thumbnail', 'thumbnail', 'preview']
     assert client.get(photo, params={'size': 'original'}).status_code == 422
+
+
+def test_claude_sees_only_what_is_switched_on(client, project, monkeypatch):
+    monkeypatch.setattr(server, 'PASSWORD', 'secret')
+    me, url = ('', 'secret'), f'/api/projects/{project["id"]}'
+    mine = f'/claude/albums/{project["id"]}'
+    project['photos'] = [{'id': JPEG, 'name': 'Anna.jpg', 'w': 3000, 'h': 2000}]
+    project['spreads']['2']['items'] = [item('photo', asset=JPEG), item('text', text='Rome')]
+    client.put(url, json=project, auth=me).raise_for_status()
+    assert client.get('/claude/albums').status_code == 401
+    key = client.post('/api/claude/key', auth=me).json()['key']
+    assert key not in (server.DATA / 'claude.json').read_text()
+    claude = {'authorization': f'Bearer {key}'}
+
+    def get(path):
+        return client.get(path, headers=claude)
+    looks = [f'{mine}/pages/2', f'{mine}/photos/{JPEG}']
+    asked.clear()
+    assert get('/claude/albums').json() == []  # everything is off at first
+    for path in (mine, f'{mine}/facts', f'{mine}/texts', *looks):
+        assert get(path).status_code == 404
+    assert client.post(f'{mine}/copy', headers=claude | {'content-length': '0'}).status_code == 404
+    client.put(f'{url}/claude', json={'work': False, 'photos': True}, auth=me)
+    assert [get(path).status_code for path in looks] == [404, 404]
+
+    client.put(f'{url}/claude', json={'work': True}, auth=me)
+    assert [a['photos'] for a in get('/claude/albums').json()] == [False]
+    assert 'Anna' not in get(mine).text and get(mine).json()['photos'][0]['id'] == JPEG
+    assert set(get(f'{mine}/facts').json()['facts'][JPEG]) == {'w', 'h', 'faces', 'city',
+                                                              'country'}
+    assert [get(path).status_code for path in looks] == [403, 403]
+    assert not [path for path in asked if 'thumbnail' in path]
+
+    client.put(f'{url}/claude', json={'work': True, 'photos': True}, auth=me)
+    page = get(looks[0])
+    assert page.headers['content-type'] == 'image/jpeg'
+    image = Image.open(io.BytesIO(page.content)).convert('RGB')
+    assert image.size == (1000, 659) and image.getpixel((150, 100))[2] > 90  # the navy photo
+    assert image.getpixel((900, 600)) == (255, 255, 255)
+    assert get(f'{mine}/pages/cover').status_code == get(f'{mine}/pages/0').status_code == 200
+    assert get(looks[1]).status_code == 200
+    assert get(f'{mine}/photos/{HEIC}').status_code == 404  # in Noodle, but not in this album
+    # The key opens nothing else, and the password of the app is not a key.
+    assert get('/api/projects').status_code == get(url).status_code == 401
+    assert client.get('/claude/albums', auth=me).status_code == 401
+    old = claude['authorization']
+    claude['authorization'] = f'Bearer {client.post("/api/claude/key", auth=me).json()["key"]}'
+    assert client.get(mine, headers={'authorization': old}).status_code == 401
+    assert get(mine).status_code == 200
+    client.delete('/api/claude/key', auth=me)
+    assert get(mine).status_code == 401
+
+
+def test_claude_changes_only_its_copy(client, project):
+    url, mine = f'/api/projects/{project["id"]}', f'/claude/albums/{project["id"]}'
+    project['photos'] = [{'id': JPEG, 'w': 3000, 'h': 2000}]
+    client.put(url, json=project).raise_for_status()
+    client.put(f'{url}/claude', json={'work': True, 'photos': True})
+    claude = {'authorization': f'Bearer {client.post("/api/claude/key").json()["key"]}'}
+    page = {'items': [item('photo', asset=JPEG)]}
+    change = {'rev': 2, 'spreads': {'2': page}}
+    assert client.put(mine, json=change, headers=claude).status_code == 403
+    made = client.post(f'{mine}/copy', headers=claude).json()['id']
+    copy = f'/claude/albums/{made}'
+    assert client.post(f'{copy}/copy', headers=claude).status_code == 409
+    assert client.put(copy, json=change, headers=claude).status_code == 409
+    change['rev'] = 1
+    assert client.put(copy, json=change, headers=claude).json() == {'rev': 2}
+    found = client.get(f'/api/projects/{made}').json()
+    assert found['name'] == 'Trip: 2026 (Claude)' and len(found['spreads']['2']['items']) == 1
+    assert client.get(url).json()['spreads']['2']['items'] == []
+    for wrong in ({'2': {'items': [item('photo', asset=HEIC)]}}, {'998': page}):
+        assert client.put(copy, json={'rev': 2, 'spreads': wrong},
+                          headers=claude).status_code == 400
+    assert client.delete(copy, headers=claude | {'content-length': '0'}).status_code == 405
+    # A copy by the user is off, and switching off the original also does that for Claude's copy.
+    other = client.post(f'{url}/copy', json=project).json()['id']
+    assert not client.get(f'/api/projects/{other}/claude').json()['work']
+    client.put(f'{url}/claude', json={'work': True, 'photos': False})
+    assert client.get(f'{copy}/pages/2', headers=claude).status_code == 403
+    client.put(f'{url}/claude', json={'work': False})
+    assert client.get('/claude/albums', headers=claude).json() == []
+
+
+def test_claude_extension(client):
+    path = '/api/claude/album-maker.mcpb'
+    reply = client.get(path, params={'at': 'http://nas:8095/'})
+    with zipfile.ZipFile(io.BytesIO(reply.content)) as pack:
+        manifest = json.loads(pack.read('manifest.json'))
+        assert manifest['server']['entry_point'] in pack.namelist()
+        assert manifest['user_config']['url']['default'] == 'http://nas:8095/'
+    assert client.get(path, params={'at': 'javascript:1'}).status_code == 422

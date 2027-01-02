@@ -38,6 +38,7 @@
     <button id="redo" title="Ctrl+Shift+Z">Redo</button>
     <button id="autofill">Fill empty pages</button>
     <button id="share">Share</button>
+    <button id="claude">Claude</button>
     <button id="export" class="primary">Export</button>
   </header>
   <aside id="tray">
@@ -127,6 +128,22 @@
   <h3>Comments</h3>
   <div id="notes"></div>
   <div class="actions"><button id="sharing-close">Close</button></div>
+</dialog>
+
+<dialog id="assistant">
+  <h2>Work on this album with Claude</h2>
+  <p>Ask Claude, in its app on your computer, to arrange pages, choose photos and write texts. Claude works in a copy, so this album stays as it is. Everything is off until you switch it on here.</p>
+  <label class="check"><input type="checkbox" id="claude-work"> Let Claude work on this album</label>
+  <p class="sent">Sends the name of the album, page layouts, texts, dates and places to Claude.</p>
+  <label class="check"><input type="checkbox" id="claude-photos"> Also share small photos</label>
+  <p class="sent">Also sends small pictures of the pages, and of any photo in this album that Claude asks for.</p>
+  <p>You can switch this off at any time, also for the copies, but what was sent cannot be taken back.</p>
+  <h3>Connect Claude</h3>
+  <p id="key-state"></p>
+  <div id="key-row"><input id="key" readonly aria-label="Key for Claude"> <button id="key-copy" class="primary">Copy</button></div>
+  <div class="row"><button id="key-make">Make a key</button> <button id="key-stop">Withdraw the key</button> <a id="extension" class="button" download>Download the extension</a></div>
+  <p>Open the extension with Claude Desktop and paste the key there. You do this once for all albums.</p>
+  <div class="actions"><button id="assistant-close">Close</button></div>
 </dialog>
 
 <dialog id="layouts">

@@ -9,17 +9,18 @@ from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
 
 import adjust
+from geometry import bled_box
 
 register_heif_opener()
 Image.MAX_IMAGE_PIXELS = 300_000_000
 LOW_DPI = 150
 PAGE_BLEED, COVER_BLEED = 3, 10  # mm past the edge, as in Fotowelt's own files
-PLAIN = 'plain'
+PLAIN = 'plain2'  # in the names of finished pictures; another one when `printable` changes
 ADJUST_CODE = Path(adjust.__file__).read_bytes()
 
 
-def workers():
-    """Photos to process at the same time: one per core, as far as the free memory allows."""
+def workers(each=400e6):
+    """Pictures to make at the same time: one per core, as far as the free memory allows."""
     try:
         cores = len(os.sched_getaffinity(0))
     except AttributeError:  # not on Linux
@@ -35,31 +36,27 @@ def workers():
             free = min(free, int(limit) - used)
     except (OSError, TypeError, ValueError):
         pass
-    return max(1, min(cores, 8, int(free // 400e6)))
+    return max(1, min(cores, 8, int(free // each)))
 
 
 def printable(source, target_dir, stem, check=True):
-    """Return a JPEG/PNG with upright pixels; untouched when it already is one.
+    """Return a JPEG/PNG with upright pixels and sRGB colours; untouched when it already is one.
 
-    `check` reads an untouched picture to the end, so that a damaged one raises an error.
+    `check` reads an untouched picture to the end, so that a damaged one raises an error. Without
+    it the picture is only used to adjust, which takes care of the colours itself.
     """
     with Image.open(source) as image:
         kind, upright = image.format, image.getexif().get(274, 1) == 1
-        if kind in ('JPEG', 'PNG') and upright:
+        if kind in ('JPEG', 'PNG') and upright and not (check and adjust.foreign(image)):
             if check:
                 image.draft(None, (image.width // 8, image.height // 8))  # quicker for a JPEG
                 image.load()
             target = target_dir / f'{stem}.{"jpg" if kind == "JPEG" else "png"}'
             Path(source).replace(target)
             return target
-        profile = image.info.get('icc_profile')
-        fixed = ImageOps.exif_transpose(image)
-        if fixed.has_transparency_data:
-            target = target_dir / f'{stem}.png'
-            fixed.convert('RGBA').save(target, icc_profile=profile)
-            return target
-        target = target_dir / f'{stem}.jpg'
-        fixed.convert('RGB').save(target, quality=95, subsampling=0, icc_profile=profile)
+        fixed = adjust.srgb(ImageOps.exif_transpose(image))
+        target = target_dir / f'{stem}.{"png" if fixed.mode == "RGBA" else "jpg"}'
+        fixed.save(target, quality=95, subsampling=0, icc_profile=adjust.SRGB_BYTES)
         return target
 
 
@@ -142,20 +139,6 @@ def decorate(source, changes, work, prints, stem):
     return made
 
 
-def _bled(box, sheet, bleed):
-    """Let a box that lies on the edge of the sheet run on past it, where the printer cuts.
-
-    static/app.js shows the same.
-    """
-    x, y, width, height = box
-    sides = []
-    for start, end, size in ((x, x + width, sheet[0]), (y, y + height, sheet[1])):
-        sides.append((-bleed if -bleed <= start <= .5 else start,
-                      size + bleed if size - .5 <= end <= size + bleed else end))
-    (left, right), (top, bottom) = sides
-    return left, top, right - left, bottom - top
-
-
 def build(album, project, prints, folder, output, artwork=(), bleeds=(PAGE_BLEED, COVER_BLEED)):
     """Fill and save `album`, a mcfx_writer.Album or pdf_writer.Sheets.
 
@@ -191,7 +174,7 @@ def build(album, project, prints, folder, output, artwork=(), bleeds=(PAGE_BLEED
         for side, x, width, height in halves:
             color = spread['background'].get(side)
             if color:
-                box = _bled((x, 0, width, height), sheet, bleed)
+                box = bled_box((x, 0, width, height), sheet, bleed)
                 album.add_photo(page, swatch(folder, color, *box[2:]), *box, z=z)
                 z += 1
         images = spread['background'].get('images', {})
@@ -206,7 +189,7 @@ def build(album, project, prints, folder, output, artwork=(), bleeds=(PAGE_BLEED
                 warn(f'the background image{named(image)} is missing')
                 continue
             x, width, height = places[side]
-            dpi = album.add_photo(page, path, *_bled((x, 0, width, height), sheet, bleed),
+            dpi = album.add_photo(page, path, *bled_box((x, 0, width, height), sheet, bleed),
                                   enhance=not change,
                                   focus=(image['fx'], image['fy']), zoom=image['zoom'],
                                   opacity=image['opacity'], z=z)
@@ -223,7 +206,7 @@ def build(album, project, prints, folder, output, artwork=(), bleeds=(PAGE_BLEED
             box = (item['x'], item['y'], item['w'], item['h'])
             rotation = item['r'] % 360
             if item['type'] != 'text' and not rotation and not item['radius']:
-                box = _bled(box, sheet, bleed)
+                box = bled_box(box, sheet, bleed)
             if item['type'] == 'text':
                 if item['text'].strip():
                     if album.add_text(page, item['text'], *box, font=item['font'],

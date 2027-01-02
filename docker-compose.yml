@@ -8,12 +8,14 @@ services:
       NOODLE_API_KEY: ${NOODLE_API_KEY}
       APP_PASSWORD: ${APP_PASSWORD:-}
       LISTEN: ${LISTEN:-127.0.0.1}
+      ALLOW_UNAUTHENTICATED_PROXY: ${ALLOW_UNAUTHENTICATED_PROXY:-}
       OPENVERSE_ID: ${OPENVERSE_ID:-}
       OPENVERSE_SECRET: ${OPENVERSE_SECRET:-}
       ARTWORK_CONTACT: ${ARTWORK_CONTACT:-}
     ports:
       - ${LISTEN:-127.0.0.1}:8095:8095
     volumes:
+      # For a folder of your own, such as ./data:/data, first: sudo chown 1000 data
       - album-data:/data
 volumes:
   album-data:

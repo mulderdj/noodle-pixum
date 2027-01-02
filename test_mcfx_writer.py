@@ -1,4 +1,5 @@
 import os
+import shutil
 import sqlite3
 
 import pytest
@@ -7,8 +8,7 @@ from PIL import Image
 
 from mcfx_writer import BLOB_SIZE, END_TAG, Album
 
-TEMPLATE = os.environ.get('MCFX_TEMPLATE', 'template.mcfx')
-pytestmark = pytest.mark.skipif(not os.path.exists(TEMPLATE), reason='set MCFX_TEMPLATE')
+TEMPLATE = os.environ['MCFX_TEMPLATE']  # see conftest.py
 
 
 def read(path):
@@ -67,3 +67,26 @@ def test_crop_is_centred(tmp_path, orientation, expected):
 def test_rejects_bad_page():
     with pytest.raises(ValueError):
         Album(TEMPLATE).add_text(999, 'x', 0, 0, 10, 10)
+
+
+def test_looks_stay_within_what_fotowelt_knows(tmp_path):
+    album = Album(TEMPLATE)
+    album.add_photo(1, photo(tmp_path / 'p.jpg'), 0, 0, 60, 40, radius=500)
+    assert {c.get('length') for c in album.root.iter('corner')} == {'200'}
+    album.add_text(1, 'One\nTwo\n', 0, 0, 50, 50)
+    assert next(album.root.iter('text')).text.count('<p ') == 2
+    files, root, _ = read(album.save(tmp_path / 'out.mcfx'))
+    assert str(tmp_path).encode() not in files['data.mcf']  # nobody needs to know the folders
+
+
+def test_keeps_what_it_does_not_know(tmp_path):
+    shutil.copy(TEMPLATE, tmp_path / 'new.mcfx')
+    with sqlite3.connect(tmp_path / 'new.mcfx') as db:
+        db.execute('ALTER TABLE Files ADD COLUMN Extra TEXT')
+        db.executemany('INSERT INTO Files (Filename, Data) VALUES (?, ?)', [
+            ('settings.bin', b'1'), ('old.jpg', b'2'), ('data.mcf~', b'3')])
+    album = Album(tmp_path / 'new.mcfx')
+    album.add_photo(1, photo(tmp_path / 'old.jpg'), 0, 0, 60, 40)
+    files, _, _ = read(album.save(tmp_path / 'out.mcfx'))
+    assert set(files) == {'data.mcf', 'folderid.xml', 'settings.bin', 'old.jpg'}
+    assert len(files['old.jpg']) > 1000

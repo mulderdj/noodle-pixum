@@ -12,11 +12,15 @@ import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 import cairocffi as cairo
 from cffi import FFI
-from PIL import Image, ImageCms, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
+import adjust
+import geometry
+import pdf_boxes
 import resize
 from shops import SHOPS
 
@@ -31,7 +35,6 @@ FONTS = {  # the free fonts that stand in for these, most of them with the same 
     'Tahoma': 'DejaVu Sans Condensed', 'Times New Roman': 'Liberation Serif',
     'Trebuchet MS': 'Fira Sans', 'Verdana': 'DejaVu Sans'}
 OTHER_FONT = 'Liberation Sans'
-SRGB = ImageCms.createProfile('sRGB')
 
 ffi = FFI()
 ffi.include(cairo.ffi)
@@ -70,7 +73,7 @@ ffi.cdef('''
     void pango_cairo_show_layout_line(cairo_t *, PangoLayoutLine *);
     int FcConfigAppFontAddDir(void *, const unsigned char *);
 ''')
-_libraries, _lock = [], threading.Lock()
+_libraries, _lock = [], threading.RLock()  # Pango is not made for several threads at once
 
 
 def _pango():
@@ -156,8 +159,7 @@ def _color(text):
 
 def _pixels(image):
     """A Pillow image as a cairo surface."""
-    parts = image.convert('RGBA').convert('RGBa').split()
-    data = bytearray(Image.merge('RGBA', [parts[n] for n in (2, 1, 0, 3)]).tobytes())
+    data = bytearray(image.convert('RGBA').convert('RGBa').tobytes('raw', 'BGRa'))
     return cairo.ImageSurface.create_for_data(data, cairo.FORMAT_ARGB32, *image.size)
 
 
@@ -174,50 +176,25 @@ def _shadow(width, height, spread, radius):
     return _pixels(Image.merge('RGBA', (black, black, black, mask))), margin, dots
 
 
-def _foreign(image):
-    """The colour profile of a picture, unless that is the usual sRGB."""
-    try:
-        profile = ImageCms.ImageCmsProfile(io.BytesIO(image.info['icc_profile']))
-        return None if 'srgb' in ImageCms.getProfileDescription(profile).lower() else profile
-    except (KeyError, ImageCms.PyCMSError, OSError, TypeError):
-        return None
-
-
-def _srgb(image):
-    """A profile other than sRGB would get lost, and with it the colours."""
-    source = _foreign(image)
-    if source:
-        try:
-            alpha = image.getchannel('A') if 'A' in image.getbands() else None
-            if image.mode not in ('RGB', 'L', 'CMYK'):
-                image = image.convert('RGB')
-            image = ImageCms.profileToProfile(image, source, SRGB, outputMode='RGB')
-            if alpha:
-                image.putalpha(alpha)
-        except (ImageCms.PyCMSError, OSError, ValueError, TypeError):
-            pass
-    return image
-
-
 def _usable(path, folder, factor):
     """The picture as it can go into the file, made smaller if `factor` is under 0.9."""
     with Image.open(path) as image:
         turned = image.getexif().get(274, 1) != 1
         if image.format == 'JPEG' and image.mode in ('RGB', 'L') and not turned \
-                and factor >= .9 and not _foreign(image):
+                and factor >= .9 and not adjust.foreign(image):
             return path
         name = hashlib.sha256(f'{path} {factor:.4f}'.encode()).hexdigest()[:24]
         if factor < .9:
             image.thumbnail([max(1, math.ceil(v * factor)) for v in image.size], Image.LANCZOS)
         if turned:
             image = ImageOps.exif_transpose(image)
-        clear = image.has_transparency_data
-        image = _srgb(image.convert('RGBA') if clear else image)
+        image = adjust.srgb(image)
+        clear = image.mode == 'RGBA'
         target = folder / f'{name}.{"png" if clear else "jpg"}'
         if clear:
             image.save(target, compress_level=1)
         else:
-            image.convert('RGB').save(target, quality=95, subsampling=0)
+            image.save(target, quality=95, subsampling=0)
         return target
 
 
@@ -232,8 +209,76 @@ def fitted(data, art=()):
     spreads, _ = resize.fit(data['spreads'], old, new, art, exact=True)
     if goal['cover'] == 'none':
         del spreads['cover']
-    return {**data, 'book': new, 'spreads': spreads,
-            'larger': new['width'] > 1.02 * old['width'] or new['height'] > 1.02 * old['height']}
+    return {**data, 'book': new, 'spreads': spreads}
+
+
+def inspect(data, art):
+    """What the editor cannot see itself: the album in the sizes and the fonts of the shop.
+
+    `art` maps ids to the records of artwork. Returns {'texts': texts with characters that cannot
+    be printed or that do not fit, 'dpi': how sharp every picture prints}.
+    """
+    data, texts, sharp = fitted(data, art), [], []
+    book, known = data['book'], {**{p['id']: p for p in data['photos']}, **art}
+    for key, spread in data['spreads'].items():
+        cover = key == 'cover'
+        size = (book['coverWidth'], book['coverHeight']) if cover else \
+            (2 * book['width'], book['height'])
+        bleed = data['print']['coverBleed' if cover and data['print']['cover'] == 'apart'
+                              else 'bleed']
+
+        def judge(use, box, **where):
+            facts = known.get(use['asset'], {})
+            if facts.get('w') and facts.get('h'):
+                if not (use.get('r', 0) % 360 or use.get('radius')):
+                    box = geometry.bled_box(box, size, bleed)
+                sharp.append({'page': key, **where, 'dpi': 25.4 / use['zoom'] * min(
+                    facts['w'] / box[2], facts['h'] / box[3])})
+        for side, use in spread['background'].get('images', {}).items():
+            half = size[0] if cover or side == 'both' else book['width']
+            judge(use, (book['width'] if side == 'right' else 0, 0, half, size[1]), side=side)
+        for item in spread['items']:
+            box = [item[n] for n in 'xywh']
+            if item['type'] == 'photo' and item['asset']:
+                judge(item, box, item=item['id'])
+            elif item['type'] == 'text' and item['text'].strip():
+                unknown, full = _measure(item['text'], box[2], box[3], item['font'], item['size'],
+                                         item['bold'], item['italic'])
+                if unknown or full:
+                    texts.append({'page': key, 'item': item['id'], 'unknown': unknown,
+                                  'full': full})
+    return {'texts': texts, 'dpi': sharp}
+
+
+def _clean(text):
+    return re.sub(r'[\x00-\x08\x0b-\x1f\ufffe\uffff]', '', text)
+
+
+def _measure(text, width, height, *style):
+    """How many characters the font lacks, and whether the text needs more room than its box."""
+    with _lock, _Text(cairo.Context(cairo.ImageSurface(cairo.FORMAT_A8, 1, 1)), _clean(text),
+                      width * MM, *style) as laid:
+        return laid.unknown, laid.lines * LINE_HEIGHT * laid.size > (height + 1) * MM
+
+
+class View(NamedTuple):
+    """One page of the file: a rectangle on a spread, in mm."""
+    name: str
+    key: str | None  # of the spread; None is a white page
+    x: float
+    y: float
+    width: float
+    height: float
+    shown: tuple  # from which x to which; the rest is the inside of the cover, which stays white
+    left: bool | None = None  # a single page: is it left of the fold?
+    fold: float = 0
+    inner: float = 0  # bleed at the fold
+
+    def cuts(self):
+        """How much the printer cuts off: left, top, right and bottom."""
+        bleed = -self.y
+        return (self.inner if self.left is False else bleed, bleed,
+                self.inner if self.left else bleed, bleed)
 
 
 class Sheets:
@@ -262,25 +307,20 @@ class Sheets:
                 px, py = py, px
         scale = max(width / px, height / py) * max(1, zoom)
         self._add(page, z, 'photo', path=Path(path), box=(x, y, width, height), focus=focus,
-                  turn=rotation, full=(px * scale, py * scale), dpi=25.4 / scale, border=border,
+                  turn=rotation, full=(px * scale, py * scale), zoom=max(1, zoom), dpi=25.4 / scale, border=border,
                   radius=radius, opacity=opacity, shadow=shadow)
         return 25.4 / scale
 
     def add_text(self, page, text, x, y, width, height, font='Arial', size=12, color='#000000',
                  align='left', bold=False, rotation=0, italic=False, valign='top', z=0):
         """Returns how many characters the font cannot show."""
-        text = re.sub(r'[\x00-\x08\x0b-\x1f\ufffe\uffff]', '', text)
-        style = (text, width * MM, font, size, bold, italic)
+        style = (_clean(text), width * MM, font, size, bold, italic)
         self._add(page, z, 'text', box=(x, y, width, height), style=style, color=color,
                   turn=rotation, align=align, valign=valign)
-        with _Text(cairo.Context(cairo.ImageSurface(cairo.FORMAT_A8, 1, 1)), *style) as laid:
-            return laid.unknown
+        return _measure(text, width, height, font, size, bold, italic)[0]
 
     def _views(self):
-        """Every page of the file: (name, key of the spread, x, y, width, height, printed x's).
-
-        These are rectangles on the spreads, in mm. A key of None makes a white page.
-        """
+        """Every page of the file."""
         goal, pages = self.goal, self.book['pages']
         w, h, bleed = goal['width'], goal['height'], goal['bleed']
         inner = bleed if goal['inner'] else 0
@@ -289,16 +329,17 @@ class Sheets:
         def side(name, key, start, left):
             """One page; `left` says whether its outer edge is on the left."""
             x = start - (bleed if left else inner)
-            found.append((name, key, x, -bleed, w + bleed + inner, h + 2 * bleed,
-                          (x, x + w + bleed + inner)))
+            found.append(View(name, key, x, -bleed, w + bleed + inner, h + 2 * bleed,
+                              (x, x + w + bleed + inner), left, start + w if left else start,
+                              inner))
         front = self.book['coverWidth'] - w
         if goal['cover'] == 'ends':
             side('cover-front', 'cover', front, False)
         if goal['layout'] == 'double':
             for n in range(0, pages + 1, 2):
                 name = '-'.join(f'{p:03}' for p in (n, n + 1) if 1 <= p <= pages)
-                found.append((name, str(n), -bleed, -bleed, 2 * w + 2 * bleed, h + 2 * bleed,
-                              (w if n == 0 else -bleed, 2 * w + bleed if n < pages else w)))
+                found.append(View(name, str(n), -bleed, -bleed, 2 * w + 2 * bleed, h + 2 * bleed,
+                                  (w if n == 0 else -bleed, 2 * w + bleed if n < pages else w)))
         else:
             for n in range(1, pages + 1):
                 side(f'{n:03}', str(n - n % 2), w if n % 2 else 0, not n % 2)
@@ -315,7 +356,7 @@ class Sheets:
 
     def _cover(self):
         by, (w, h) = self.goal['coverBleed'], self.page_size('cover')
-        return 'cover', 'cover', -by, -by, w + 2 * by, h + 2 * by, (-by, w + by)
+        return View('cover', 'cover', -by, -by, w + 2 * by, h + 2 * by, (-by, w + by))
 
     def _prepare(self, ppi):
         """Make the pictures that cannot go in as they are; `ppi` is the finest they may be."""
@@ -341,7 +382,7 @@ class Sheets:
         surface.set_mime_data('application/x-cairo.uuid', str(path).encode())
         return surface
 
-    def _draw_photo(self, context, raster, box, turn, path, focus, full, border, radius, opacity,
+    def _draw_photo(self, context, raster, box, path, focus, full, border, radius, opacity,
                     shadow, **_):
         _, _, w, h = box
         thick, radius = border[0], min(radius, w / 2, h / 2)
@@ -382,48 +423,70 @@ class Sheets:
             context.get_source().set_extend(cairo.EXTEND_PAD)
         context.paint_with_alpha(1 if together else opacity)
         context.restore()
+        if raster:
+            surface.finish()  # gives back the memory; a PDF reads its pictures at the end
         if together:
             context.pop_group_to_source()
             context.paint_with_alpha(opacity)
 
     @staticmethod
-    def _draw_text(context, raster, box, turn, style, color, align, valign):
+    def _draw_text(context, raster, box, style, color, align, valign, **_):
         _, _, w, h = box
         context.rectangle(0, 0, w, h)
         context.clip()
         context.scale(1 / MM, 1 / MM)
         context.set_source_rgb(*_color(color))
-        with _Text(context, *style) as laid:
+        with _lock, _Text(context, *style) as laid:
             laid.draw(w * MM, h * MM, align, valign)
 
     def _draw(self, context, view, raster=False):
         """`context` measures in mm, from the corner of the page."""
-        _, key, x, y, _, height, (start, end) = view
-        context.translate(-x, -y)
-        context.rectangle(start, y, end - start, height)
+        (start, end), fold, inner = view.shown, view.fold, view.inner
+        context.translate(-view.x, -view.y)
+        context.rectangle(start, view.y, end - start, view.height)
         context.clip()
-        for _, kind, values in sorted(self.content.get(key, []), key=lambda c: c[0]):
-            left, top, w, h = values['box']
+        for _, kind, values in sorted(self.content.get(view.key, []), key=lambda c: c[0]):
             context.save()
+            if inner:
+                values, other = self._at_fold(values, view)
+                if other:  # only its border or shadow can reach this page
+                    context.rectangle(start if view.left else fold, view.y,
+                                      end - start - inner, view.height)
+                    context.clip()
+            left, top, w, h = values['box']
             context.translate(left + w / 2, top + h / 2)
             context.rotate(math.radians(values['turn']))
             context.translate(-w / 2, -h / 2)
             (self._draw_photo if kind == 'photo' else self._draw_text)(context, raster, **values)
             context.restore()
 
+    @staticmethod
+    def _at_fold(values, view):
+        """Let what ends at the fold run on into the bleed there."""
+        straight = 'full' in values and not values['radius']
+        old = values['box']
+        box, other = geometry.inner_bleed(old, values['turn'], view.left, view.fold, view.inner)
+        if not straight or box is old:
+            return values, other
+        least = [v / values['zoom'] for v in values['full']]  # just covers the old box
+        grow = max(box[2] / least[0], box[3] / least[1]) * values['zoom']
+        return {**values, 'box': box, 'full': tuple(v * grow for v in least)}, other
+
     def _pdf(self, path, views):
         surface = cairo.PDFSurface(str(path), 1, 1)
         surface.restrict_to_version(cairo.PDF_VERSION_1_4)
         for view in views:
-            surface.set_size(view[4] * MM, view[5] * MM)
+            surface.set_size(view.width * MM, view.height * MM)
             context = cairo.Context(surface)
             context.scale(MM, MM)
             self._draw(context, view)
             surface.show_page()
         surface.finish()
+        pdf_boxes.add_boxes(path, [[v * MM for v in view.cuts()] for view in views],
+                            adjust.SRGB_BYTES)
 
     def _jpg(self, view):
-        width, height = view[4:6]
+        width, height = view.width, view.height
         ppi = min(PPI, 25.4 * math.sqrt(MAX_PIXELS / (width * height)))
         size = [max(1, round(v / 25.4 * ppi)) for v in (width, height)]
         surface = cairo.ImageSurface(cairo.FORMAT_RGB24, *size)
@@ -438,7 +501,7 @@ class Sheets:
         for quality in (95, 90, 80, 70):
             data = io.BytesIO()
             image.save(data, 'JPEG', quality=quality, subsampling=0, dpi=(ppi, ppi),
-                       icc_profile=ImageCms.ImageCmsProfile(SRGB).tobytes())
+                       icc_profile=adjust.SRGB_BYTES)
             if not self.rules['limit'] or data.tell() < self.rules['limit'] * 1e6:
                 break
         return data.getvalue()
@@ -459,10 +522,16 @@ class Sheets:
                 views.append(self._cover())
             with zipfile.ZipFile(f'{output}.zip', 'w') as out, \
                     ThreadPoolExecutor(self.workers) as pool:
+                large = []
                 for at in range(0, len(views), self.workers):  # not all pages in the memory
                     some = views[at:at + self.workers]
                     for view, data in zip(some, pool.map(self._jpg, some)):
-                        out.writestr(f'{view[0]}.jpg', data)
+                        out.writestr(f'{view.name}.jpg', data)
+                        if self.rules['limit'] and len(data) > self.rules['limit'] * 1e6:
+                            large.append(view.name)
+            if large:
+                self.notes.append(f'{", ".join(large)}: larger than the {self.rules["limit"]} MB '
+                                  f'that {self.rules["name"]} accepts')
             self.files = ['.zip']
             return
         ppi, limit = self.rules.get('ppi'), self.rules['limit']

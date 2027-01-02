@@ -4,17 +4,21 @@ import base64
 import errno
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
 import uuid
 import zipfile
 import zlib
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
@@ -24,6 +28,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from lxml import etree
+from PIL import Image
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 from starlette.background import BackgroundTask
 
@@ -40,14 +45,61 @@ URL = os.environ.get('NOODLE_URL', '').rstrip('/')
 KEY = os.environ.get('NOODLE_API_KEY', '')
 PASSWORD = os.environ.get('APP_PASSWORD', '')
 LISTEN = os.environ.get('LISTEN', '').strip('[]')  # set by docker-compose.yml
+OPEN_PROXY = os.environ.get('ALLOW_UNAUTHENTICATED_PROXY') == '1'
 DATA = Path(os.environ.get('DATA_DIR', 'data'))
 MAX_TEMPLATE = 300 * 1024 * 1024
+MAX_BACKUP = 2 * 1024 ** 3
 
 noodle = httpx.AsyncClient(base_url=f'{URL}/api', headers={'x-api-key': KEY}, timeout=60)
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@asynccontextmanager
+async def lifespan(_):
+    await asyncio.to_thread(safekeeping.sweep, DATA)
+    yield
+    await noodle.aclose()
+    await artwork.web.aclose()
+
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+
+def hide_links(record):
+    """Who can read the log must not get the links of shared albums with it."""
+    record.args = tuple(re.sub(r'(/share/[^/]*/)[^/?]+', r'\1[hidden]', a) if isinstance(a, str)
+                        else a for a in record.args or ())
+    return True
+
+
+logging.getLogger('uvicorn.access').addFilter(hide_links)
 jobs = {}
+# Some requests run in threads of their own. Whoever reads a file and writes it back holds the lock
+# of that album, and never during an `await`, because others then wait for it on the event loop.
+album_locks, layouts_lock, restore_lock = defaultdict(threading.RLock), threading.RLock(), threading.Lock()
+
+
+def locked(project):
+    return album_locks[str(project)]
+
+
+tries = defaultdict(list)  # (what, visitor) -> when
+
+
+def too_many(what, visitor, count=False, limit=20, seconds=60):
+    """Did this visitor do this too often in the last minute? `count` adds one try."""
+    now = time.monotonic()
+    recent = [t for t in tries[what, visitor] if now - t < seconds]
+    if count:
+        recent.append(now)
+    if recent:
+        tries[what, visitor] = recent
+    else:
+        del tries[what, visitor]
+    return len(recent) >= limit
+
+
 # What the shared page needs, besides its own addresses. There is nothing private in these.
-PUBLIC = re.compile(r'/(?:style\.css|view\.js|draw\.js|adjust\.js|'
+PUBLIC = re.compile(r'/(?:healthz|style\.css|view\.js|draw\.js|adjust\.js|geometry\.js|'
                     r'fonts/[\w-]+\.woff2|fonts/print/[\w-]+\.ttf)')
 
 Color = Annotated[str, Field(pattern=r'^#[0-9a-fA-F]{6}$')]
@@ -226,6 +278,11 @@ async def guard(request: Request, call_next):
     if not PASSWORD and LISTEN not in ('', 'localhost', '::1') and not LISTEN.startswith('127.'):
         return Response('Other devices can reach this app, so it needs a password. '
                         'Set APP_PASSWORD in .env and start it again.', 503)
+    if not PASSWORD and not OPEN_PROXY and \
+            (request.headers.get('x-forwarded-for') or request.headers.get('forwarded')):
+        return Response('This app is behind a proxy, so it needs a password. Set APP_PASSWORD in '
+                        '.env and start it again. If the proxy asks for a login itself, set '
+                        'ALLOW_UNAUTHENTICATED_PROXY=1 instead.', 503)
     # The path that the routes see; `request.url` also depends on headers of the visitor.
     path = request.scope['path']
     shared = path.startswith('/share/')
@@ -234,11 +291,17 @@ async def guard(request: Request, call_next):
         if not size.isdecimal() or int(size) > 20000:
             return Response(status_code=413)
     if PASSWORD and not shared and not PUBLIC.fullmatch(path):
+        visitor, login = request.client and request.client.host, request.headers.get('authorization')
+        if login and too_many('login', visitor):
+            return Response('Too many wrong passwords. Try again in a minute', 429,
+                            {'Retry-After': '60'})
         try:
-            given = base64.b64decode(request.headers.get('authorization', '')[6:]).split(b':', 1)[1]
+            given = base64.b64decode((login or '')[6:]).split(b':', 1)[1]
         except (ValueError, IndexError):
             given = b''
         if not secrets.compare_digest(given, PASSWORD.encode()):
+            if login:  # browsers first ask without one
+                too_many('login', visitor, count=True)
             return Response(status_code=401, headers={'WWW-Authenticate': 'Basic realm="Albums"'})
     if request.method not in ('GET', 'HEAD') and \
             request.headers.get('sec-fetch-site', 'same-origin') not in ('same-origin', 'none'):
@@ -256,6 +319,18 @@ async def guard(request: Request, call_next):
     return response
 
 
+@app.get('/healthz')
+async def healthz():
+    return {'ok': True}
+
+
+class Gone(HTTPException):
+    """Noodle has no such thing (any more)."""
+
+
+RETRY = .5, 1.5  # seconds to wait before asking again
+
+
 async def ask(method, path, **kwargs):
     if not URL or not KEY:
         raise HTTPException(503, 'Set NOODLE_URL and NOODLE_API_KEY first')
@@ -267,13 +342,21 @@ async def ask(method, path, **kwargs):
         raise HTTPException(502, 'Noodle Gallery refused the API key. It needs album.read, '
                                  'asset.read, asset.view and asset.download')
     if reply.status_code != 200:
-        raise HTTPException(502, f'Noodle Gallery answered {reply.status_code}')
+        raise (Gone if reply.status_code in (400, 404) else HTTPException)(
+            502, f'Noodle Gallery answered {reply.status_code}')
     return reply
+
+
+async def ask_json(method, path, **kwargs):
+    try:
+        return (await ask(method, path, **kwargs)).json()
+    except ValueError as error:
+        raise HTTPException(502, 'Noodle Gallery sent an unreadable answer') from error
 
 
 @app.get('/api/albums')
 async def albums():
-    found = (await ask('GET', '/albums')).json()
+    found = await ask_json('GET', '/albums')
     found.sort(key=lambda a: a.get('endDate') or a.get('createdAt') or '', reverse=True)
     return [{'id': a['id'], 'name': a['albumName'], 'count': a['assetCount']} for a in found]
 
@@ -282,8 +365,12 @@ def _facts(asset):
     """Size, and a mark that changes whenever the photo is edited in Noodle."""
     exif = asset.get('exifInfo') or {}
     mark = f'{asset.get("updatedAt")} {asset.get("thumbhash")}'
-    return {'w': asset.get('width') or exif.get('exifImageWidth'),
-            'h': asset.get('height') or exif.get('exifImageHeight'),
+    size = asset.get('width'), asset.get('height')
+    if not all(size):  # as the camera wrote it: possibly on its side
+        size = exif.get('exifImageWidth'), exif.get('exifImageHeight')
+        if str(exif.get('orientation')) in '5678':
+            size = size[::-1]
+    return {'w': size[0], 'h': size[1],
             'version': hashlib.sha256(mark.encode()).hexdigest()[:12]}
 
 
@@ -315,22 +402,27 @@ async def faces(asset):
 
 @app.post('/api/photos/check')
 async def check_photos(ids: Annotated[list[uuid.UUID], Field(max_length=10000)]):
-    """Current facts of photos already in an album; deleted photos are left out."""
-    limit, facts = asyncio.Semaphore(8), {}
+    """Current facts of photos already in an album, which ones are deleted, and whether Noodle did
+    not tell about some."""
+    limit, facts, missing, unreachable = asyncio.Semaphore(8), {}, [], []
 
     async def one(asset):
         async with limit:
             try:
-                found = (await ask('GET', f'/assets/{asset}')).json()
+                found = await ask_json('GET', f'/assets/{asset}')
+            except Gone:
+                return missing.append(str(asset))
             except HTTPException:
-                return
+                return unreachable.append(str(asset))
+            if found.get('isTrashed'):
+                return missing.append(str(asset))
             exif = found.get('exifInfo') or {}
             # Only shown in the editor; an album does not store where its photos were taken.
             facts[str(asset)] = {**_facts(found), 'faces': await faces(asset), **{
                 name: (exif.get(name) or '').strip()[:500]
                 for name in ('city', 'state', 'country', 'description')}}
     await asyncio.gather(*map(one, ids))
-    return facts
+    return {'facts': facts, 'missing': missing, 'unreachable': bool(unreachable)}
 
 
 @app.get('/api/photos')
@@ -340,7 +432,7 @@ async def photos(album: uuid.UUID | None = None, page: int = 1):
              'order': 'asc' if album else 'desc'}
     if album:
         query['albumIds'] = [str(album)]
-    found = (await ask('POST', '/search/metadata', json=query)).json()['assets']
+    found = (await ask_json('POST', '/search/metadata', json=query))['assets']
     items = []
     for asset in found['items']:
         items.append({'id': asset['id'], 'name': asset['originalFileName'], **_facts(asset),
@@ -380,12 +472,12 @@ def product_of(folder):
 
 
 def store(folder, data):
-    safekeeping.write(folder / 'project.json', data)
+    safekeeping.write(folder / 'project.json', {**data, 'schemaVersion': safekeeping.SCHEMA})
 
 
 @app.get('/api/projects')
 def projects():
-    found = [load(p.parent) for p in (DATA / 'projects').glob('*/project.json')]
+    found = [p for _, p in safekeeping.readable((DATA / 'projects').glob('*/project.json'))]
     found.sort(key=lambda p: p['saved'], reverse=True)
     return [{'id': p['id'], 'name': p['name'], 'saved': p['saved'], 'book': p['book'],
              'product': product_of(DATA / 'projects' / p['id'])}
@@ -451,19 +543,19 @@ def read(project: uuid.UUID):
 
 @app.put('/api/projects/{project}')
 async def save(project: uuid.UUID, design: Design):
-    # No await between load and store, so saves cannot interleave.
-    folder = folder_of(project)
-    data = load(folder)
-    # Whoever saved last may save again: the answer to that save can have been lost.
-    if design.rev != data['rev'] and not (design.by and design.by == data.get('by')):
-        raise HTTPException(409, 'This album was changed in another window')
-    if set(design.spreads) != set(data['spreads']):
-        raise HTTPException(400, 'The pages do not match this book')
-    if data['rev'] > 1:  # the album as it was created is empty
-        safekeeping.remember(folder, data)
-    data.update(design.model_dump(mode='json'), rev=data['rev'] + 1, saved=time.time())
-    store(folder, data)
-    return {'rev': data['rev']}
+    with locked(project):
+        folder = folder_of(project)
+        data = load(folder)
+        # Whoever saved last may save again: the answer to that save can have been lost.
+        if design.rev != data['rev'] and not (design.by and design.by == data.get('by')):
+            raise HTTPException(409, 'This album was changed in another window')
+        if set(design.spreads) != set(data['spreads']):
+            raise HTTPException(400, 'The pages do not match this book')
+        if data['rev'] > 1:  # the album as it was created is empty
+            safekeeping.remember(folder, data)
+        data.update(design.model_dump(mode='json'), rev=data['rev'] + 1, saved=time.time())
+        store(folder, data)
+        return {'rev': data['rev']}
 
 
 @app.post('/api/projects/{project}/copy')
@@ -515,6 +607,7 @@ async def change_product(project: uuid.UUID, request: Request, check: bool = Fal
             await asyncio.to_thread(shutil.copytree, folder / 'art', target / 'art')
         store(target, {**data, 'id': made, 'name': f'{data["name"][:180]} (new product)',
                        'rev': 1, 'saved': time.time(), 'book': book, 'spreads': spreads,
+                       'print': None,  # the new book is one of Pixum
                        **resize.helpers(data, data['book'], book)})
     except BaseException:
         shutil.rmtree(target, ignore_errors=True)
@@ -524,11 +617,12 @@ async def change_product(project: uuid.UUID, request: Request, check: bool = Fal
 
 @app.delete('/api/projects/{project}')
 def delete(project: uuid.UUID):
-    if jobs.get(project, {}).get('state') == 'running':
-        raise HTTPException(409, 'This album is being exported. Wait until that is done')
-    safekeeping.discard(folder_of(project), DATA / 'trash')
-    jobs.pop(project, None)
-    return {}
+    with locked(project):
+        if jobs.get(project, {}).get('state') == 'running':
+            raise HTTPException(409, 'This album is being exported. Wait until that is done')
+        safekeeping.discard(folder_of(project), DATA / 'trash')
+        jobs.pop(project, None)
+        return {}
 
 
 @app.get('/api/trash')
@@ -545,17 +639,19 @@ def trashed(project):
 
 @app.post('/api/trash/{project}/restore')
 def untrash(project: uuid.UUID):
-    folder = trashed(project)
-    if (DATA / 'projects' / folder.name).exists():
-        raise HTTPException(409, 'This album is already in the list')
-    safekeeping.recover(folder, DATA / 'projects')
-    return {}
+    with locked(project):
+        folder = trashed(project)
+        if (DATA / 'projects' / folder.name).exists():
+            raise HTTPException(409, 'This album is already in the list')
+        safekeeping.recover(folder, DATA / 'projects')
+        return {}
 
 
 @app.delete('/api/trash/{project}')
 def erase(project: uuid.UUID):
-    shutil.rmtree(trashed(project))
-    return {}
+    with locked(project):
+        shutil.rmtree(trashed(project))
+        return {}
 
 
 @app.get('/api/projects/{project}/versions')
@@ -570,16 +666,16 @@ def versions(project: uuid.UUID):
 
 @app.post('/api/projects/{project}/versions/{at}')
 async def go_back(project: uuid.UUID, at: int):
-    # No await, so that this cannot interleave with a save.
-    folder = folder_of(project)
-    path, data = folder / 'versions' / f'{at}.json', load(folder)
-    if not path.exists():
-        raise HTTPException(404, 'That version is no longer there')
-    old = safekeeping.read(path)
-    safekeeping.remember(folder, data, always=True)
-    store(folder, {**data, **{k: old.get(k) for k in safekeeping.DESIGN},
-                   'rev': data['rev'] + 1, 'by': '', 'saved': time.time()})
-    return {}
+    with locked(project):
+        folder = folder_of(project)
+        path, data = folder / 'versions' / f'{at}.json', load(folder)
+        if not path.exists():
+            raise HTTPException(404, 'That version is no longer there')
+        old = safekeeping.read(path)
+        safekeeping.remember(folder, data, always=True)
+        store(folder, {**data, **{k: old.get(k) for k in safekeeping.DESIGN},
+                       'rev': data['rev'] + 1, 'by': '', 'saved': time.time()})
+        return {}
 
 
 @app.get('/api/layouts')
@@ -590,21 +686,22 @@ def layouts():
 
 @app.post('/api/layouts')
 async def add_layout(layout: Layout):
-    # No await, so that two saves cannot interleave.
-    found = layouts()
-    if len(found) >= 200:
-        raise HTTPException(409, 'There are 200 saved layouts. Delete one first.')
-    for item in layout.items:  # only the arrangement is kept, not the photos
-        item.asset = item.adjust = item.style = None
-    DATA.mkdir(exist_ok=True)
-    safekeeping.write(DATA / 'layouts.json', [*found, layout.model_dump(mode='json')])
-    return {}
+    with layouts_lock:
+        found = layouts()
+        if len(found) >= 200:
+            raise HTTPException(409, 'There are 200 saved layouts. Delete one first.')
+        for item in layout.items:  # only the arrangement is kept, not the photos
+            item.asset = item.adjust = item.style = None
+        DATA.mkdir(exist_ok=True)
+        safekeeping.write(DATA / 'layouts.json', [*found, layout.model_dump(mode='json')])
+        return {}
 
 
 @app.delete('/api/layouts/{layout}')
 async def delete_layout(layout: uuid.UUID):
-    safekeeping.write(DATA / 'layouts.json', [i for i in layouts() if i['id'] != str(layout)])
-    return {}
+    with layouts_lock:
+        safekeeping.write(DATA / 'layouts.json', [i for i in layouts() if i['id'] != str(layout)])
+        return {}
 
 
 @app.get('/api/backup')
@@ -617,7 +714,7 @@ def backup():
     os.close(handle)
     path = Path(path)
     try:
-        safekeeping.pack(DATA / 'projects', path)
+        safekeeping.pack(DATA / 'projects', path, locked)
     except BaseException as error:
         path.unlink(missing_ok=True)
         if getattr(error, 'errno', None) == errno.ENOSPC:
@@ -627,15 +724,35 @@ def backup():
                         media_type='application/zip', background=BackgroundTask(path.unlink))
 
 
-def adopt(folder):
-    """Check one album of a backup, make it complete and add it to the list."""
-    book = measure(folder / 'template.mcfx')
-    design = Design(**{**safekeeping.read(folder / 'project.json'), 'by': ''})
-    if set(design.spreads) != set(page_keys(book)):
-        raise ValueError('The pages do not match the book')
+class TooNew(ValueError):
+    pass
+
+
+def check_art(folder):
+    """Every piece of artwork is complete and can be opened."""
     for path in folder.glob('art/*.json'):
         if str(Art(**safekeeping.read(path)).id) != path.stem:
             raise ValueError('Artwork with a wrong name')
+    for path in folder.glob('art/*'):
+        kind = {'.jpg': 'JPEG', '.png': 'PNG', '.webp': 'WEBP'}.get(path.suffix)
+        if kind:
+            try:
+                with Image.open(path, formats=[kind]) as image:
+                    image.load()
+            except (OSError, SyntaxError, Image.DecompressionBombError) as error:
+                raise ValueError('Damaged artwork') from error
+
+
+def adopt(folder):
+    """Check one album of a backup, make it complete and add it to the list."""
+    book = measure(folder / 'template.mcfx')
+    found = safekeeping.read(folder / 'project.json')
+    if found.get('schemaVersion', 1) > safekeeping.SCHEMA:
+        raise TooNew('This backup was made by a newer version of this app. Update the app first')
+    design = Design(**{**found, 'by': ''})
+    if set(design.spreads) != set(page_keys(book)):
+        raise ValueError('The pages do not match the book')
+    check_art(folder)
     for path in safekeeping.versions(folder):
         old = Design(**safekeeping.read(path))
         if set(old.spreads) != set(design.spreads):
@@ -654,15 +771,21 @@ def adopt(folder):
 
 
 def bring_back(source, target):
+    with restore_lock:  # two at once could choose the same names
+        return _bring_back(source, target)
+
+
+def _bring_back(source, target):
     folders = safekeeping.unpack(source, target)
     saved = target / 'layouts.json'
     extra = [Layout(**i) for i in safekeeping.read(saved)] if saved.exists() else []
     names = [adopt(folder) for folder in folders]  # all of them are good before any is added
     if extra:
-        have = layouts()
-        known = {i['id'] for i in have}
-        safekeeping.write(DATA / 'layouts.json', have + [
-            i.model_dump(mode='json') for i in extra if str(i.id) not in known])
+        with layouts_lock:
+            have = layouts()
+            known = {i['id'] for i in have}
+            safekeeping.write(DATA / 'layouts.json', have + [
+                i.model_dump(mode='json') for i in extra if str(i.id) not in known])
     (DATA / 'projects').mkdir(exist_ok=True)
     for folder, name in zip(folders, names):
         folder.rename(DATA / 'projects' / name)
@@ -676,11 +799,17 @@ async def restore(request: Request):
     with tempfile.TemporaryDirectory(prefix='restore-', dir=DATA) as temp:
         source, target = Path(temp) / 'backup.zip', Path(temp) / 'albums'
         target.mkdir()
+        size = 0
         with open(source, 'wb') as out:
             async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_BACKUP:
+                    raise HTTPException(413, 'That backup is too large')
                 out.write(chunk)
         try:
             return {'count': await asyncio.to_thread(bring_back, source, target)}
+        except TooNew as error:
+            raise HTTPException(400, str(error)) from error
         except (zipfile.BadZipFile, ValidationError, ValueError, KeyError, TypeError,
                 RuntimeError, zlib.error, FileNotFoundError, HTTPException) as error:
             raise HTTPException(400, 'That is not a complete backup made by this app; '
@@ -711,26 +840,40 @@ async def artwork_thumbnail(source: Source, key: str):
     return Response(data, media_type=kind, headers={'Cache-Control': 'private, max-age=86400'})
 
 
+@asynccontextmanager
+async def arriving(folder):
+    """A place for a file that is still coming in."""
+    folder.mkdir(exist_ok=True)
+    path = folder / f'{uuid.uuid4()}.raw'
+    try:
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
+
+
 @app.post('/api/projects/{project}/art')
 async def upload_art(project: uuid.UUID, request: Request,
                      name: Annotated[str, Field(max_length=300)] = ''):
-    folder, data = folder_of(project), bytearray()
-    async for chunk in request.stream():
-        data += chunk
-        if len(data) > artwork.MAX_BYTES:
-            raise HTTPException(413, 'That image file is too large')
+    folder = folder_of(project)
     facts = {'source': 'upload', 'name': name or 'Image', 'by': '', 'license': '',
              'licenseUrl': '', 'page': '', 'credit': False}
-    return await asyncio.to_thread(artwork.keep, folder / 'art', bytes(data), facts)
+    async with arriving(folder / 'art') as raw:
+        with open(raw, 'wb') as out:
+            async for chunk in request.stream():
+                out.write(chunk)
+                if out.tell() > artwork.MAX_BYTES:
+                    raise HTTPException(413, 'That image file is too large')
+        return await asyncio.to_thread(artwork.keep, folder / 'art', raw, facts)
 
 
 @app.post('/api/projects/{project}/art/{source}/{key}')
 async def add_art(project: uuid.UUID, source: Source, key: str):
     folder, found = folder_of(project), artwork.known(source, key)
-    data, _ = await artwork.download(found['file'])
     facts = {k: found[k] for k in
              ('source', 'name', 'by', 'license', 'licenseUrl', 'page', 'credit')}
-    return await asyncio.to_thread(artwork.keep, folder / 'art', data, facts)
+    async with arriving(folder / 'art') as raw:
+        await artwork.download(found['file'], to=raw)
+        return await asyncio.to_thread(artwork.keep, folder / 'art', raw, facts)
 
 
 @app.get('/api/projects/{project}/art/{key}')
@@ -741,6 +884,20 @@ def show_art(project: uuid.UUID, key: uuid.UUID,
         raise HTTPException(404, 'Image not found')
     return FileResponse(path, media_type='image/webp',
                         headers={'Cache-Control': 'private, max-age=31536000, immutable'})
+
+
+@app.delete('/api/projects/{project}/art/{key}')
+async def delete_art(project: uuid.UUID, key: uuid.UUID):
+    with locked(project):
+        folder = folder_of(project)
+        if str(key) in pictures(load(folder)):
+            raise HTTPException(409, 'This artwork is still on a page')
+        found = list((folder / 'art').glob(f'{key}.*'))
+        if not found:
+            raise HTTPException(404, 'Image not found')
+        for path in found:
+            path.unlink(missing_ok=True)
+        return {}
 
 
 def secret_of(folder):
@@ -765,32 +922,35 @@ def sharing(project: uuid.UUID):
 
 @app.post('/api/projects/{project}/share')
 async def share(project: uuid.UUID):
-    folder = folder_of(project)
-    if not secret_of(folder):
-        safekeeping.write(folder / 'share.json', {'secret': secrets.token_urlsafe(24)})
-    return {}
+    with locked(project):
+        folder = folder_of(project)
+        if not secret_of(folder):
+            safekeeping.write(folder / 'share.json', {'secret': secrets.token_urlsafe(24)})
+        return {}
 
 
 @app.delete('/api/projects/{project}/share')
 async def unshare(project: uuid.UUID):
-    (folder_of(project) / 'share.json').unlink(missing_ok=True)
-    return {}
+    with locked(project):
+        (folder_of(project) / 'share.json').unlink(missing_ok=True)
+        return {}
 
 
-# Comments change without an await in between, so that two changes cannot interleave.
 @app.post('/api/projects/{project}/comments/{comment}')
 async def mark_comment(project: uuid.UUID, comment: uuid.UUID, done: bool):
-    folder = folder_of(project)
-    store_comments(folder, [{**c, 'done': done} if c['id'] == str(comment) else c
-                            for c in comments_of(folder)])
-    return {}
+    with locked(project):
+        folder = folder_of(project)
+        store_comments(folder, [{**c, 'done': done} if c['id'] == str(comment) else c
+                                for c in comments_of(folder)])
+        return {}
 
 
 @app.delete('/api/projects/{project}/comments/{comment}')
 async def delete_comment(project: uuid.UUID, comment: uuid.UUID):
-    folder = folder_of(project)
-    store_comments(folder, [c for c in comments_of(folder) if c['id'] != str(comment)])
-    return {}
+    with locked(project):
+        folder = folder_of(project)
+        store_comments(folder, [c for c in comments_of(folder) if c['id'] != str(comment)])
+        return {}
 
 
 def shared_folder(project: uuid.UUID, secret: str):
@@ -850,7 +1010,14 @@ def shared_art(folder: Shared, project: uuid.UUID, asset: uuid.UUID):
 
 
 @app.post('/share/{project}/{secret}/comments')
-async def comment(folder: Shared, new: Comment):
+async def comment(folder: Shared, new: Comment, request: Request):
+    if too_many('comment', request.client and request.client.host, count=True, limit=21):
+        raise HTTPException(429, 'Too many comments at once. Try again in a minute')
+    with locked(folder.name):
+        return add_comment(folder, new)
+
+
+def add_comment(folder, new):
     found, spreads = comments_of(folder), load(folder)['spreads']
     if new.page not in spreads:
         raise HTTPException(400, 'That page is not in this album')
@@ -873,26 +1040,56 @@ async def light(project: uuid.UUID):
     async def one(asset, changes):
         async with limit:
             try:
-                picture = (await image(uuid.UUID(asset), 'thumbnail')).body
+                if asset in art:
+                    picture = await asyncio.to_thread(
+                        (folder / 'art' / f'{asset}.thumbnail.webp').read_bytes)
+                else:
+                    picture = (await image(uuid.UUID(asset), 'thumbnail')).body
                 for name, change in changes.items():
-                    white, black = await asyncio.to_thread(adjust.lost, picture, change)
-                    if max(white, black) >= .05:
+                    white, black, color = await asyncio.to_thread(adjust.lost, picture, change)
+                    if max(white, black) >= .05 or color >= .1:
                         found.append({'asset': asset, 'recipe': name, 'white': white,
-                                      'black': black})
+                                      'black': black, 'color': color})
             except (HTTPException, OSError, ValueError):
                 pass  # the export reports pictures that cannot be read
     await asyncio.gather(*(
         one(asset, {name: c for name, c in changes.items() if c})
         for asset, changes in exporter.wanted(data, art).items()
-        if asset not in art and any(changes.values())))
+        if any(changes.values())))
     lost = {(f['asset'], f['recipe']): f for f in found}
     return [{'page': key, 'item': use.get('id'), 'white': hit['white'], 'black': hit['black'],
-             'asset': use['asset']}
+             'color': hit['color'], 'asset': use['asset']}
             for key, use, name in exporter.uses(data, art)
             if (hit := lost.get((use['asset'], name)))]
 
 
+@app.get('/api/projects/{project}/preflight')
+def preflight(project: uuid.UUID):
+    """How the album turns out at the shop it is for. Nothing to tell for Pixum."""
+    folder = folder_of(project)
+    data = load(folder)
+    if not data.get('print'):
+        return {'texts': [], 'dpi': []}
+    return pdf_writer.inspect(data, {r['id']: r for r in artwork.listing(folder / 'art')})
+
+
 ENDINGS = '.mcfx', '.pdf', '-cover.pdf', '.zip'  # of the files an export can make
+
+
+async def fetch(path, params, target, waits):
+    for wait in (*waits, None):
+        try:
+            async with noodle.stream('GET', path, params=params) as reply:
+                reply.raise_for_status()
+                with open(target, 'wb') as out:
+                    async for chunk in reply.aiter_bytes():
+                        out.write(chunk)
+            return
+        except httpx.HTTPError as error:
+            code = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else 503
+            if wait is None or code < 500 and code != 429:
+                raise
+        await asyncio.sleep(wait)
 
 
 async def prepare(asset, changes, work, prints, pool):
@@ -902,8 +1099,8 @@ async def prepare(asset, changes, work, prints, pool):
     RAW and for damaged files.
     """
     try:
-        version = _facts((await ask('GET', f'/assets/{asset}')).json())['version']
-    except (HTTPException, ValueError, AttributeError):
+        version = _facts(await ask_json('GET', f'/assets/{asset}'))['version']
+    except (HTTPException, AttributeError):
         version = None  # not known, so do not reuse anything
     for kind in ('original', 'fullsize'):
         if version and (files := exporter.kept(prints, f'{asset}-{version}-{kind}', changes)):
@@ -913,11 +1110,7 @@ async def prepare(asset, changes, work, prints, pool):
         path = f'/assets/{asset}/{"original" if kind == "original" else "thumbnail"}'
         params = {'edited': 'true', **({} if kind == 'original' else {'size': kind})}
         try:
-            async with noodle.stream('GET', path, params=params) as reply:
-                reply.raise_for_status()
-                with open(raw, 'wb') as out:
-                    async for chunk in reply.aiter_bytes():
-                        out.write(chunk)
+            await fetch(path, params, raw, RETRY if kind == 'original' else ())
         except httpx.HTTPError:
             shaky = '-retry'  # may work next time, so do not reuse what comes instead
             continue
@@ -946,10 +1139,9 @@ def write(folder, data, files, work, art):
     if not data.get('print'):
         album = Album(folder / 'template.mcfx')
         return exporter.build(album, data, files, work, work / 'export.mcfx', art), ['.mcfx']
-    sheets = pdf_writer.Sheets(data, work, exporter.workers())
+    each = 800e6 if data['print']['format'] == 'jpg' else 400e6  # a page in full, or a photo
+    sheets = pdf_writer.Sheets(data, work, exporter.workers(each))
     warnings = exporter.build(sheets, data, files, work, work / 'export', art, sheets.bleeds)
-    if data['larger']:  # the editor judged the photos at the smaller size of the album
-        warnings = [{**w, 'known': w['known'] and 'dpi' not in w['text']} for w in warnings]
     return [{'text': note} for note in sheets.notes] + warnings, sheets.files
 
 
@@ -999,18 +1191,19 @@ async def run_export(job, folder):
                 group.create_task(one(asset, changes))
         warnings, made = await asyncio.to_thread(write, folder, data, files, work, art)
         job['warnings'] += warnings
-        for ending in ENDINGS:
-            if ending in made:
-                (work / f'export{ending}').replace(folder / f'export{ending}')
-            else:
-                (folder / f'export{ending}').unlink(missing_ok=True)
         job['files'] = made
+        with locked(folder.name):
+            for ending in ENDINGS:
+                if ending in made:
+                    (work / f'export{ending}').replace(folder / f'export{ending}')
+                else:
+                    (folder / f'export{ending}').unlink(missing_ok=True)
+            safekeeping.write(folder / 'export.json', {
+                'warnings': job['warnings'], 'files': made, 'shop': job['shop']})
         used = set(files.values())
         for path in prints.iterdir():
             if path not in used:
                 path.unlink()
-        (folder / 'export.json').write_text(json.dumps(
-            {'warnings': job['warnings'], 'files': made, 'shop': job['shop']}), 'utf-8')
         job['state'] = 'ready'
     except Exception as error:
         job.update(state='failed', error=problem(error))
@@ -1033,16 +1226,17 @@ def status(project, folder):
 
 @app.post('/api/projects/{project}/export')
 async def export(project: uuid.UUID):
-    folder = folder_of(project)
-    job, shop = jobs.get(project), (load(folder).get('print') or {}).get('shop')
-    if job and job['state'] == 'running' and job['shop'] != shop:
-        raise HTTPException(409, 'The export for another shop is not finished yet. '
-                                 'Try again in a moment')
-    if not job or job['state'] != 'running':
-        job = jobs[project] = {'state': 'running', 'done': 0, 'total': 0, 'warnings': [],
-                               'shop': shop}
-        job['task'] = asyncio.create_task(run_export(job, folder))
-    return {}
+    with locked(project):
+        folder = folder_of(project)
+        job, shop = jobs.get(project), (load(folder).get('print') or {}).get('shop')
+        if job and job['state'] == 'running' and job['shop'] != shop:
+            raise HTTPException(409, 'The export for another shop is not finished yet. '
+                                     'Try again in a moment')
+        if not job or job['state'] != 'running':
+            job = jobs[project] = {'state': 'running', 'done': 0, 'total': 0, 'warnings': [],
+                                   'shop': shop}
+            job['task'] = asyncio.create_task(run_export(job, folder))
+        return {}
 
 
 @app.get('/api/projects/{project}/export')

@@ -1,6 +1,8 @@
 """The pages drawn for other shops. No .mcfx template is needed."""
 import io
 import re
+import shutil
+import subprocess
 import zipfile
 
 import pytest
@@ -45,7 +47,7 @@ def photo(path, size=(600, 400), color='navy', **options):
 
 def sizes(path):
     """The pages of a PDF, in mm."""
-    boxes = re.findall(rb'/MediaBox \[ 0 0 ([\d.]+) ([\d.]+) \]', path.read_bytes())
+    boxes = re.findall(rb'/MediaBox \[ 0 0 ([\d.]+) ([\d.]+) \]\s+/BleedBox', path.read_bytes())
     return [tuple(round(float(v) / pdf_writer.MM, 1) for v in box) for box in boxes]
 
 
@@ -183,3 +185,109 @@ def test_editor_shows_the_fonts_that_are_printed():
         assert (folder / name).exists()
     assert all(f"'{font}'" in css for font in pdf_writer.FONTS.values())
 
+
+
+def test_many_pages_of_text_at_once(tmp_path):
+    data = album('photobox')
+    for n, spread in enumerate(data['spreads'].values()):
+        spread['items'] = [item('text', text=f'Chapter {n} ' * 30, x=x, y=10, w=90, h=150,
+                                font=font, bold=n % 2 == 0)
+                           for x, font in ((10, 'Georgia'), (110, 'Arial'), (300, 'Calibri'))]
+    _, warnings = make(data, tmp_path)
+    assert warnings == [] and (tmp_path / 'export.zip').exists()
+
+
+@pytest.mark.parametrize('shop', ['photoweb', 'own'])
+def test_bleed_at_the_fold(tmp_path, shop):
+    data = album(shop)
+    data['print'].update(cover='ends', inner=True, bleed=3)
+    spreads, last = data['spreads'], str(BOOK['pages'])
+    path = photo(tmp_path / 'navy.jpg', (2900, 2100))
+    spreads['0']['items'] = [item('photo', asset='navy', x=280, y=0, w=280, h=210)]
+    spreads[last]['background']['left'] = '#00ff00'
+    spreads['2']['background'].update(left='#ff0000', right='#0000ff')
+    spreads['2']['items'] = [item('shape', color='#ffff00', x=200, y=50, w=160, h=50),
+                             item('shape', color='#00ffff', x=279.8, y=150, w=50, h=50,
+                                  borderWidth=5, borderColor='#ff00ff')]
+    spreads['cover']['items'] = [item('shape', color='#ff0000', x=0, y=0, w=280, h=210),
+                                 item('shape', color='#0000ff', x=290, y=0, w=280, h=210)]
+    made = pages(data, tmp_path, navy=path)
+
+    def color(name, x, y):
+        picture = made[name]
+        found = picture.getpixel((min(picture.width - 1, round(x * picture.width / 286)),
+                                  round((y + 3) * picture.height / 216)))
+        return ''.join('01'[v > 128] for v in found)
+    assert made['001'].size == (3378, 2551)
+    assert made['001'].getpixel((0, 1000)) == pytest.approx((0, 0, 128), abs=6)
+    assert color(f'{int(last):03}', 286, 100) == '010'
+    assert color('002', 286, 20) == '100' and color('003', 0, 20) == '001'  # each its own colour
+    assert color('002', 286, 75) == color('003', 0, 75) == '110'  # what crosses the fold goes on
+    assert color('003', 0, 175) == '011'
+    assert color('002', 281, 175) == '101'  # the border of the neighbour reaches over the fold ...
+    assert color('002', 285, 175) == '100'  # ... but not into the bleed
+    assert color('cover-back', 286, 100) == '100' and color('cover-front', 0, 100) == '001'
+
+
+def test_cover_pages_are_centred(tmp_path):
+    data = album('photobox')
+    data['spreads']['cover']['items'] = [
+        item('shape', color='#000000', x=290 + 90, y=50, w=100, h=100),
+        item('shape', color='#000000', x=90, y=50, w=100, h=100)]
+    made = pages(data, tmp_path)
+    for name in ('cover-front', 'cover-back'):
+        left, _, right, _ = made[name].convert('L').point(lambda v: 255 * (v < 128)).getbbox()
+        bleed = made[name].width - (left + right)
+        assert abs(bleed) <= data['print']['bleed'] * 300 / 25.4 + 2
+
+
+def test_pixels_keep_their_colours():
+    surface = pdf_writer._pixels(Image.new('RGBA', (2, 2), (200, 100, 50, 128)))
+    assert bytes(surface.get_data())[:4] == pytest.approx(bytes((25, 50, 100, 128)), abs=1)
+
+
+def test_says_when_a_page_is_too_large(tmp_path, monkeypatch):
+    monkeypatch.setitem(SHOPS['photoweb'], 'limit', .0001)
+    sheets, _ = make(album('photoweb'), tmp_path)
+    assert len(sheets.notes) == 1 and '001' in sheets.notes[0] and 'accepts' in sheets.notes[0]
+
+
+@pytest.mark.parametrize('shop', ['flexilivre', 'saal', 'whitewall', 'blurb', 'own'])
+def test_print_boxes(tmp_path, shop):
+    data = album(shop, **({'inner': True, 'cover': 'ends'} if shop == 'own' else {}))
+    data['spreads']['2']['items'] = [item('text', text='Rome')]
+    make(data, tmp_path)
+    for path in tmp_path.glob('export*.pdf'):
+        made, bleed = path.read_bytes(), data['print'][
+            'coverBleed' if 'cover' in path.name else 'bleed']
+        # Every table tells where its objects are, and points to the table before it.
+        at, tables = int(re.search(rb'startxref\n(\d+)\n%%EOF\n$', made)[1]), 0
+        while at is not None:
+            table, end = made[at:], made.index(b'%%EOF', at)
+            assert table.startswith(b'xref\n')
+            for first, count, rows in re.findall(
+                    rb'(?:xref\n)?(\d+) (\d+)\n((?:\d{10} \d{5} [nf] \n)+)', made[at:end]):
+                assert len(rows) == 20 * int(count)
+                for n, row in enumerate(rows.splitlines()):
+                    if b' n' in row:
+                        assert made[int(row[:10]):].startswith(b'%d 0 obj' % (int(first) + n))
+            before = re.search(rb'/Prev (\d+)', made[at:end])
+            at, tables = before and int(before[1]), tables + 1
+        assert tables == 2 and b'/OutputIntents' in made
+        found = [[[float(v) / pdf_writer.MM for v in box.split()] for box in boxes]
+                 for boxes in re.findall(rb'/MediaBox \[(.*?)\]\s+/BleedBox \[(.*?)\]\s+'
+                                         rb'/TrimBox \[(.*?)\]', made)]
+        assert len(found) == len(sizes(path)) > 0
+        for n, (media, whole, trim) in enumerate(found):
+            assert media == pytest.approx(whole, abs=.01)
+            inner = 0 if shop in ('whitewall', 'blurb') and 'cover' not in path.name else bleed
+            right_page = n % 2 == 0
+            double = shop == 'saal' or 'cover' in path.name
+            left, right = (bleed, bleed) if double else (inner, bleed) if right_page else (bleed, inner)
+            if shop == 'own':  # the front of the cover comes first and the back last
+                left = right = bleed
+            assert trim == pytest.approx([left, bleed, media[2] - right, media[3] - bleed], abs=.01)
+    if shutil.which('pdfinfo'):
+        told = subprocess.run(['pdfinfo', '-box', str(tmp_path / 'export.pdf')], text=True,
+                              capture_output=True, check=True)
+        assert 'TrimBox' in told.stdout and not told.stderr

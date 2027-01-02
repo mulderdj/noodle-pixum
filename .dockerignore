@@ -3,3 +3,5 @@
 data
 *.mcfx
 test_*.py
+conftest.py
+tests

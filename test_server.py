@@ -1,12 +1,14 @@
 import errno
 import io
 import json
+import logging
 import os
 import shutil
 import sqlite3
 import time
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
@@ -15,11 +17,11 @@ from lxml import etree
 from PIL import Image
 
 import resize
+import safekeeping
 import server
 from mcfx_writer import END_TAG
 
-TEMPLATE = os.environ.get('MCFX_TEMPLATE', 'template.mcfx')
-pytestmark = pytest.mark.skipif(not os.path.exists(TEMPLATE), reason='set MCFX_TEMPLATE')
+TEMPLATE = os.environ['MCFX_TEMPLATE']  # see conftest.py
 JPEG, HEIC, RAW, CUT = (str(uuid.UUID(int=n)) for n in (1, 2, 3, 4))
 asked = []
 
@@ -56,6 +58,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(server, 'DATA', tmp_path)
     monkeypatch.setattr(server, 'URL', 'http://noodle')
     monkeypatch.setattr(server, 'KEY', 'key')
+    server.tries.clear()
     monkeypatch.setattr(server, 'noodle', httpx.AsyncClient(
         base_url='http://noodle/api', headers={'x-api-key': 'key'},
         transport=httpx.MockTransport(noodle)))
@@ -183,9 +186,22 @@ def test_export_for_another_shop(client, project, monkeypatch):
                             'format', 'layout', 'cover', 'inner', 'bleed', 'coverBleed')}}
     client.put(url, json=project).raise_for_status()
     assert client.get(url).json()['print'] == project['print']
+    project['spreads']['2']['items'][1].update(text='Rome \U0010fffd')
+    project['spreads']['4']['items'] = [item('text', text='word ' * 400),
+                                        item('text', text='Fits'), item('photo')]
+    project['spreads']['4']['background']['images'] = {'left': {'asset': JPEG, 'zoom': 2}}
+    project['photos'] = [{'id': JPEG, 'name': 'a.jpg', 'w': 3000, 'h': 2000, 'taken': ''}]
+    client.put(url, json={**project, 'rev': 2}).raise_for_status()
+    found = client.get(f'{url}/preflight').json()
+    low, text = (i['id'] for i in project['spreads']['2']['items'])
+    assert found['texts'] == [
+        {'page': '2', 'item': text, 'unknown': 1, 'full': False},
+        {'page': '4', 'item': project['spreads']['4']['items'][0]['id'], 'unknown': 0, 'full': True}]
+    assert [(d.get('item'), d.get('side'), round(d['dpi'])) for d in found['dpi']] == [
+        (low, None, 76), (None, 'left', 28)]
     job = export(client, url)
     assert job['state'] == 'ready' and job['files'] == ['.pdf', '-cover.pdf'], job
-    assert any('dpi' in w['text'] and not w['known'] for w in job['warnings'])
+    assert any('only 76 dpi' in w['text'] for w in job['warnings'])
     assert client.get(f'{url}/export.pdf').content[:5] == b'%PDF-'
     reply = client.get(f'{url}/export-cover.pdf')
     assert reply.content[:5] == b'%PDF-' and '-cover.pdf' in reply.headers['content-disposition']
@@ -194,7 +210,8 @@ def test_export_for_another_shop(client, project, monkeypatch):
     assert client.get(f'{url}/export').json()['files'] == job['files']
 
     project['print'] = None
-    client.put(url, json={**project, 'rev': 2}).raise_for_status()
+    client.put(url, json={**project, 'rev': 3}).raise_for_status()
+    assert client.get(f'{url}/preflight').json() == {'texts': [], 'dpi': []}
     monkeypatch.setitem(server.jobs, uuid.UUID(project['id']), {'state': 'running', 'shop': 'saal'})
     assert client.post(f'{url}/export').status_code == 409
     server.jobs.clear()
@@ -433,9 +450,9 @@ def test_photo_details(client, monkeypatch):
         base_url='http://noodle/api', transport=httpx.MockTransport(answer)))
     monkeypatch.setattr(server, 'seen_faces', {})
     allowed[0] = False
-    assert client.post('/api/photos/check', json=[JPEG]).json()[JPEG]['faces'] is None
+    assert client.post('/api/photos/check', json=[JPEG]).json()['facts'][JPEG]['faces'] is None
     allowed[0] = True
-    found = client.post('/api/photos/check', json=[JPEG]).json()[JPEG]
+    found = client.post('/api/photos/check', json=[JPEG]).json()['facts'][JPEG]
     assert found['faces'] == [[.1, .1, .2, .3]]
     assert [found[n] for n in ('city', 'state', 'country', 'description')] == [
         'Rome', '', 'Italy', 'Dinner']
@@ -450,9 +467,17 @@ def test_finds_lost_light(client, project, monkeypatch):
     url = f'/api/projects/{project["id"]}'
     light, dark = item('photo', asset=JPEG, adjust={'exposure': 100}), item('photo', asset=JPEG)
     project['spreads']['2']['items'] = [light, dark, item('photo', asset=HEIC, adjust={'warmth': 5})]
+    skin = io.BytesIO()
+    Image.new('RGB', (100, 100), (230, 150, 130)).save(skin, 'PNG')
+    art = client.post(f'{url}/art', content=skin.getvalue()).json()['id']
+    strong = item('photo', asset=art, adjust={'saturation': 100})
+    project['spreads']['4']['items'] = [strong]
     client.put(url, json=project).raise_for_status()
-    assert client.get(f'{url}/light').json() == [
-        {'page': '2', 'item': light['id'], 'asset': JPEG, 'white': 1, 'black': 0}]
+    found = client.get(f'{url}/light').json()
+    assert sorted(found, key=lambda f: f['page']) == [
+        {'page': '2', 'item': light['id'], 'asset': JPEG, 'white': 1, 'black': 0,
+         'color': 0},
+        {'page': '4', 'item': strong['id'], 'asset': art, 'white': 0, 'black': 0, 'color': 1}]
 
 
 def test_trash(client, project):
@@ -549,7 +574,9 @@ def test_rejects_wild_adjustments(client, project):
 
 
 def test_photos_are_checked_for_changes(client):
-    facts = client.post('/api/photos/check', json=[JPEG, RAW]).json()
+    reply = client.post('/api/photos/check', json=[JPEG, RAW]).json()
+    facts = reply['facts']
+    assert reply['missing'] == [RAW] and not reply['unreachable']
     assert list(facts) == [JPEG] and facts[JPEG]['w'] == 300 and len(facts[JPEG]['version']) == 12
 
 
@@ -585,7 +612,10 @@ def test_change_product(client, project, tmp_path):
     art = client.post(f'{url}/art', content=picture('PNG')).json()['id']
     project['spreads']['2']['items'] = [item('photo', asset=JPEG, x=0, y=0), item('photo', asset=art)]
     project['spreads']['24']['items'] = [item('text', text='Bye')]
-    client.put(url, json=project)
+    project['print'] = {'shop': 'own', 'format': 'pdf', 'layout': 'single', 'cover': 'none',
+                        'inner': True, 'width': 200, 'height': 200, 'bleed': 3, 'coverBleed': 3,
+                        'coverWidth': 400, 'coverHeight': 200}
+    client.put(url, json=project).raise_for_status()
     before = client.get(url).json()
     small = other_book(tmp_path / 'small.mcfx', 102.5, 135, 20)
 
@@ -598,7 +628,7 @@ def test_change_product(client, project, tmp_path):
     made = client.post(f'{url}/product?drop=true', content=small).json()['id']
     assert client.get(url).json() == before
     copy = client.get(f'/api/projects/{made}').json()
-    assert copy['spreads']['2']['items'][0]['w'] == 45 and copy['art'][0]['id'] == art
+    assert copy['print'] is None and copy['spreads']['2']['items'][0]['w'] == 45 and copy['art'][0]['id'] == art
     assert client.put(f'/api/projects/{made}', json=copy).status_code == 200
     client.post(f'/api/projects/{made}/export')
     while (job := client.get(f'/api/projects/{made}/export').json())['state'] == 'running':
@@ -624,3 +654,220 @@ def test_password_and_foreign_sites(client, monkeypatch):
     assert client.get('/').status_code == 401
     assert client.get('/', auth=('me', 'wrong')).status_code == 401
     assert client.get('/', auth=('me', 'sécret')).status_code == 200
+
+
+def test_needs_a_password_behind_a_proxy(client, monkeypatch):
+    for name in ('X-Forwarded-For', 'Forwarded'):
+        assert client.get('/api/projects', headers={name: 'for=1.2.3.4'}).status_code == 503
+    monkeypatch.setattr(server, 'OPEN_PROXY', True)
+    assert client.get('/api/projects', headers={'X-Forwarded-For': '1.2.3.4'}).status_code == 200
+    monkeypatch.setattr(server, 'OPEN_PROXY', False)
+    monkeypatch.setattr(server, 'PASSWORD', 'x')
+    assert client.get('/api/projects', auth=('', 'x'),
+                      headers={'X-Forwarded-For': '1.2.3.4'}).status_code == 200
+
+
+def test_guessing_the_password_is_slow(client, monkeypatch):
+    clock = [time.monotonic()]
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(server, 'PASSWORD', 'x')
+    for _ in range(30):  # a browser that asks first is not guessing
+        assert client.get('/').status_code == 401
+    for _ in range(20):
+        assert client.get('/', auth=('', 'wrong')).status_code == 401
+    assert client.get('/', auth=('', 'x')).status_code == 429
+    clock[0] += 61
+    assert client.get('/', auth=('', 'x')).status_code == 200
+
+
+def test_a_damaged_album_does_not_hide_the_others(client, project):
+    broken = server.DATA / 'projects' / str(uuid.uuid4())
+    broken.mkdir()
+    (broken / 'project.json').write_text('')
+    assert [p['id'] for p in client.get('/api/projects').json()] == [project['id']]
+    backup = client.get('/api/backup').content
+    assert client.post('/api/backup', content=backup).json() == {'count': 1}
+
+
+def test_saving_at_the_same_time(tmp_path):
+    path = tmp_path / 'x.json'
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda n: safekeeping.write(path, ['x' * 5000, n]), range(200)))
+    assert safekeeping.read(path)[0] == 'x' * 5000 and list(tmp_path.iterdir()) == [path]
+
+
+def test_layouts_saved_at_the_same_time_are_all_kept(client):
+    def save(n):
+        return client.post('/api/layouts', json={'id': str(uuid.uuid4()), 'name': str(n), 'w': 100,
+                                                 'h': 100, 'items': [item('photo')]}).status_code
+    with ThreadPoolExecutor(8) as pool:
+        assert set(pool.map(save, range(40))) == {200}
+    assert len(client.get('/api/layouts').json()) == 40
+
+
+def test_backups_that_are_too_large(client, project, monkeypatch):
+    backup = client.get('/api/backup').content
+    monkeypatch.setattr(server, 'MAX_BACKUP', 1000)
+    assert client.post('/api/backup', content=backup).status_code == 413
+    monkeypatch.setattr(server, 'MAX_BACKUP', 2 ** 31)
+    for name, value in (('MAX_BACKUP', 100000), ('MAX_FILES', 1)):
+        with monkeypatch.context() as patch:
+            patch.setattr(safekeeping, name, value)
+            assert client.post('/api/backup', content=backup).status_code == 400
+    assert len(client.get('/api/projects').json()) == 1
+    assert not list(server.DATA.glob('restore-*'))
+
+
+@pytest.mark.parametrize('code', [
+    'CREATE TRIGGER t AFTER UPDATE ON Files BEGIN DELETE FROM Files; END',
+    'CREATE VIEW v AS SELECT 1', 'CREATE TABLE Other(a)'])
+def test_rejects_books_with_code_inside(client, tmp_path, code):
+    path = tmp_path / 'bad.mcfx'
+    shutil.copy(TEMPLATE, path)
+    with sqlite3.connect(path) as db:
+        db.execute(code)
+    assert client.post('/api/projects', params={'name': 'x'},
+                       content=path.read_bytes()).status_code == 400
+
+
+def answers(monkeypatch, answer):
+    monkeypatch.setattr(server, 'noodle', httpx.AsyncClient(
+        base_url='http://noodle/api', headers={'x-api-key': 'key'},
+        transport=httpx.MockTransport(answer)))
+
+
+def test_photos_that_are_gone_and_photos_that_cannot_be_asked(client, monkeypatch):
+    def answer(request):
+        asset = request.url.path.split('/')[-1]
+        if asset == RAW:
+            return httpx.Response(429)
+        return httpx.Response(404) if asset == JPEG else \
+            httpx.Response(200, json={'id': asset, 'isTrashed': True})
+    answers(monkeypatch, answer)
+    assert client.post('/api/photos/check', json=[JPEG]).json() == {
+        'facts': {}, 'missing': [JPEG], 'unreachable': False}
+    reply = client.post('/api/photos/check', json=[JPEG, HEIC, RAW]).json()
+    assert sorted(reply['missing']) == [JPEG, HEIC] and reply['unreachable']
+    answers(monkeypatch, lambda request: httpx.Response(200, text='<html>Sign in</html>'))
+    assert client.get('/api/albums').status_code == client.get('/api/photos').status_code == 502
+
+
+@pytest.mark.parametrize('turn, size', [(None, (4000, 3000)), (1, (4000, 3000)), ('6', (3000, 4000)),
+                                        (8, (3000, 4000))])
+def test_size_of_a_photo_the_camera_stored_sideways(turn, size):
+    exif = {'exifImageWidth': 4000, 'exifImageHeight': 3000, 'orientation': turn}
+    assert tuple(server._facts({'exifInfo': exif})[n] for n in 'wh') == size
+    known = server._facts({'width': 30, 'height': 40, 'exifInfo': exif})
+    assert (known['w'], known['h']) == (30, 40)
+
+
+def test_asks_again_for_an_original(client, project, monkeypatch):
+    monkeypatch.setattr(server, 'RETRY', (0, 0))
+    url, tries = f'/api/projects/{project["id"]}', []
+
+    def answer(request):
+        if request.url.path.endswith('/original'):
+            tries.append(1)
+            if len(tries) < 3:
+                return httpx.Response(503)
+        return noodle(request)
+    answers(monkeypatch, answer)
+    project['spreads']['2']['items'] = [item('photo', asset=JPEG)]
+    client.put(url, json=project).raise_for_status()
+    assert export(client, url)['warnings'] == [] and len(tries) == 3
+
+
+def test_deletes_artwork_that_is_not_used(client, project):
+    url = f'/api/projects/{project["id"]}'
+    skin = io.BytesIO()
+    Image.new('RGB', (50, 50), 'navy').save(skin, 'PNG')
+    art = client.post(f'{url}/art', content=skin.getvalue()).json()['id']
+    project['spreads']['2']['background']['images'] = {'left': {'asset': art}}
+    rev = client.put(url, json=project).json()['rev']
+    assert client.delete(f'{url}/art/{art}').status_code == 409
+    project['spreads']['2']['background']['images'] = {}
+    client.put(url, json={**project, 'rev': rev}).raise_for_status()
+    assert client.delete(f'{url}/art/{art}').status_code == 200
+    assert client.get(url).json()['art'] == [] and not list(server.DATA.glob(f'projects/*/art/{art}*'))
+    assert client.delete(f'{url}/art/{art}').status_code == 404
+
+
+def remade(backup, change):
+    """The backup with each file passed through `change(name, data)`."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(backup)) as old, zipfile.ZipFile(out, 'w') as new:
+        for name in old.namelist():
+            new.writestr(name, change(name, old.read(name)))
+    return out.getvalue()
+
+
+def test_backup_from_another_version_or_with_damaged_artwork(client, project):
+    url = f'/api/projects/{project["id"]}'
+    skin = io.BytesIO()
+    Image.effect_noise((200, 200), 50).convert('RGB').save(skin, 'JPEG')
+    client.post(f'{url}/art', content=skin.getvalue()).raise_for_status()
+    good = client.get('/api/backup').content
+
+    def version(number):
+        def change(name, data):
+            if not name.endswith('/project.json'):
+                return data
+            album = json.loads(data)
+            assert album.pop('schemaVersion') == 1
+            return json.dumps({**album, **({'schemaVersion': number} if number else {})})
+        return client.post('/api/backup', content=remade(good, change))
+    assert version(None).json() == {'count': 1}
+    assert version(2).status_code == 400 and 'newer version' in version(2).json()['detail']
+    for ending in ('.jpg', '.preview.webp'):
+        for damage in (lambda data: data[:len(data) // 2], lambda data: b'GIF89a' + data[6:]):
+            bad = remade(good, lambda name, data: damage(data) if name.endswith(ending) else data)
+            assert client.post('/api/backup', content=bad).status_code == 400
+    assert len(client.get('/api/projects').json()) == 2
+
+
+def test_going_back_restores_the_shop_even_within_a_second(client, project, monkeypatch):
+    url = f'/api/projects/{project["id"]}'
+    size = {'format': 'pdf', 'layout': 'double', 'cover': 'apart', 'inner': False, 'bleed': 3,
+            'coverBleed': 3, 'width': 200, 'height': 200, 'coverWidth': 410, 'coverHeight': 200}
+    monkeypatch.setattr(server.time, 'time', lambda: 1.8e9)
+    rev = client.put(url, json={**project, 'print': {'shop': 'saal', **size}}).json()['rev']
+    client.put(url, json={**project, 'rev': rev, 'name': 'Two'}).raise_for_status()
+    first = client.get(f'{url}/versions').json()[-1]['at']
+    client.post(f'{url}/versions/{first}').raise_for_status()
+    assert client.get(url).json()['print']['shop'] == 'saal'
+    client.post(f'{url}/versions/{first}').raise_for_status()
+    found = client.get(f'{url}/versions').json()
+    assert len(found) == 3 and 'Two' in [v['name'] for v in found]
+
+
+def test_start_removes_what_a_crash_left(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, 'DATA', tmp_path)
+    album = tmp_path / 'projects' / 'a'
+    keep = [album / 'project.json', album / 'prints' / 'x.jpg', album / 'art' / 'x.png',
+            album / 'export.mcfx', tmp_path / 'layouts.json']
+    lose = [tmp_path / 'restore-1' / 'backup.zip', album / 'work-1' / 'x', album / 'art' / 'x.raw',
+            album / 'export.mcfx.part', album / '.project.json.1.part']
+    for path in keep + lose:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    with TestClient(server.app):
+        assert all(p.exists() for p in keep) and not any(p.exists() for p in lose)
+        assert not (album / 'work-1').exists() and not (tmp_path / 'restore-1').exists()
+
+
+def test_health_needs_no_password(client, monkeypatch):
+    monkeypatch.setattr(server, 'PASSWORD', 'secret')
+    assert client.get('/healthz').json() == {'ok': True}
+    assert client.get('/api/projects').status_code == 401
+
+
+def test_log_hides_shared_links(caplog):
+    log = logging.getLogger('uvicorn.access')
+    was, log.propagate = log.propagate, True
+    try:
+        with caplog.at_level('INFO', 'uvicorn.access'):
+            log.info('%s - "%s %s HTTP/%s" %d', '1.2.3.4:5', 'GET', '/share/abc/s3cret/album?v=2',
+                     '1.1', 200)
+    finally:
+        log.propagate = was
+    assert 's3cret' not in caplog.text and '/share/abc/[hidden]/album?v=2' in caplog.text

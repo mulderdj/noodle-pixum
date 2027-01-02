@@ -1,6 +1,7 @@
 import asyncio
 import io
 
+import httpcore
 import httpx
 import pytest
 from fastapi import HTTPException
@@ -110,3 +111,64 @@ def test_transparent_webp_stays_transparent(tmp_path):
     Image.new('RGBA', (30, 30), (0, 0, 0, 0)).save(data, 'WEBP')
     record = artwork.keep(tmp_path / 'art', data.getvalue(), {})
     assert artwork.file_of(tmp_path / 'art', record['id']).suffix == '.png'
+
+
+def test_connects_to_the_address_that_was_checked(monkeypatch):
+    asked, connected = [], []
+
+    async def lookup(self, host, port, **_):
+        asked.append(host)
+        # The second answer is another one, as a hostile site could arrange.
+        return [(2, 1, 6, '', ('93.184.216.34' if len(asked) == 1 else '192.168.1.1', port))]
+
+    async def connect(self, host, port, **_):
+        connected.append(host)
+        raise httpcore.ConnectError('offline')
+    monkeypatch.setattr(asyncio.BaseEventLoop, 'getaddrinfo', lookup)
+    monkeypatch.setattr(httpcore.AnyIOBackend, 'connect_tcp', connect)
+    monkeypatch.setattr(artwork, 'getproxies', dict)
+    monkeypatch.setattr(artwork, 'web', httpx.AsyncClient(transport=artwork._transport(),
+                                                          trust_env=False))
+    with pytest.raises(HTTPException):
+        asyncio.run(artwork.download('http://files.test/x'))
+    assert connected == [] and len(asked) == 2
+    with pytest.raises(httpcore.ConnectError):
+        asked.clear()
+        asyncio.run(artwork.PublicOnly().connect_tcp('files.test', 80))
+    assert connected == ['93.184.216.34']
+
+
+def test_texts_in_a_drawing_have_letters(tmp_path):
+    svg = (b'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40"><text x="5" y="30" '
+           b'font-size="30" font-family="%s">%s</text></svg>')
+    seen = set()
+    for font in (b'Carlito', b'Gelasio'):
+        for text in (b'iii', b'WWW'):
+            record = artwork.keep(tmp_path / 'art', svg % (font, text), {})
+            with Image.open(artwork.file_of(tmp_path / 'art', record['id'])) as image:
+                seen.add(image.getchannel('A').getbbox())
+    assert None not in seen and len(seen) == 4
+
+
+def test_a_huge_drawing(tmp_path):
+    svg = SVG.replace(b'viewBox="0 0 20 10"', b'viewBox="0 0 20 10" width="25000" height="12500"')
+    record = artwork.keep(tmp_path / 'art', svg, {})
+    assert (record['w'], record['h']) == (4000, 2000)
+
+
+def test_downloads_into_a_file(web, tmp_path):
+    asyncio.run(artwork.download('https://files.test/1', to=tmp_path / 'x'))
+    assert (tmp_path / 'x').read_bytes() == SVG
+    record = artwork.keep(tmp_path / 'art', tmp_path / 'x', {})
+    assert record['w'] == 4000 and not (tmp_path / 'x').exists()
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(artwork.download('https://files.test/1', 50, to=tmp_path / 'x'))
+    assert error.value.status_code == 413
+
+
+def test_redirect_to_nowhere(monkeypatch):
+    monkeypatch.setattr(artwork, 'web', httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(302))))
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(artwork.download('https://files.test/1'))
+    assert error.value.status_code == 502

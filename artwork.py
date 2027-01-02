@@ -1,6 +1,7 @@
 """Free images and clipart: search Wikimedia Commons and Openverse, keep copies per album."""
 import asyncio
 import html
+import io
 import ipaddress
 import json
 import os
@@ -13,11 +14,14 @@ import uuid
 from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
+from urllib.request import getproxies
 
+import httpcore
 import httpx
 from fastapi import HTTPException
 from PIL import Image
 
+import safekeeping
 from exporter import printable
 
 OPENVERSE_ID = os.environ.get('OPENVERSE_ID', '')
@@ -27,7 +31,41 @@ MAX_BYTES = 100 * 1024 * 1024
 COMMONS = 'https://commons.wikimedia.org/w/api.php'
 OPENVERSE = 'https://api.openverse.org/v1'
 
-web = httpx.AsyncClient(timeout=60, headers={
+
+async def _addresses(host, port):
+    """Where a site is. Fails if any of that is in the home network."""
+    try:
+        found = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as error:
+        raise HTTPException(502, f'Cannot reach {host}') from error
+    found = [f[4][0] for f in found]
+    if not found or not all(ipaddress.ip_address(f.split('%')[0]).is_global for f in found):
+        raise HTTPException(502, 'That image has an unusable address')
+    return found
+
+
+class PublicOnly(httpcore.AnyIOBackend):
+    """Connects to the very address that was checked: a second lookup could give another one."""
+
+    async def connect_tcp(self, host, port, **options):
+        problem = None
+        for address in await _addresses(host, port):
+            try:
+                return await super().connect_tcp(address, port, **options)
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as error:
+                problem = error
+        raise problem
+
+
+def _transport():
+    if getproxies():  # then the proxy looks up the addresses
+        return None
+    transport = httpx.AsyncHTTPTransport()
+    transport._pool._network_backend = PublicOnly()  # httpx has no setting for it
+    return transport
+
+
+web = httpx.AsyncClient(timeout=60, transport=_transport(), headers={
     'user-agent': 'album-maker/1.0' + (f' ({CONTACT})' if CONTACT else '')})
 results = OrderedDict()  # (source, id) -> search result; images are only fetched from here
 busy = asyncio.Semaphore(4)
@@ -135,16 +173,11 @@ async def _check_public(url):
     parts = urlsplit(url)
     if parts.scheme not in ('http', 'https') or not parts.hostname:
         raise HTTPException(502, 'That image has an unusable address')
-    try:
-        found = await asyncio.get_running_loop().getaddrinfo(
-            parts.hostname, parts.port or 443, type=socket.SOCK_STREAM)
-    except OSError as error:
-        raise HTTPException(502, f'Cannot reach {parts.hostname}') from error
-    if not all(ipaddress.ip_address(f[4][0].split('%')[0]).is_global for f in found):
-        raise HTTPException(502, 'That image has an unusable address')
+    await _addresses(parts.hostname, parts.port or 443)
 
 
-async def download(url, limit=MAX_BYTES, headers=None):
+async def download(url, limit=MAX_BYTES, headers=None, to=None):
+    """Returns (the file itself, or nothing if it goes into the file `to`; its type)."""
     async with busy:
         for _ in range(5):
             await _check_public(url)
@@ -152,18 +185,21 @@ async def download(url, limit=MAX_BYTES, headers=None):
             try:
                 async with web.stream('GET', url, headers=own) as reply:
                     if reply.is_redirect:
-                        url = urljoin(url, reply.headers['location'])
+                        place = reply.headers.get('location')
+                        if not place:
+                            raise HTTPException(502, 'The image site sent an incomplete answer')
+                        url = urljoin(url, place)
                         continue
                     if reply.status_code == 429:
                         raise HTTPException(503, 'Too many requests to that site. Try again later')
                     if reply.status_code != 200:
                         raise HTTPException(502, f'The image site answered {reply.status_code}')
-                    data = bytearray()
-                    async for chunk in reply.aiter_bytes():
-                        data += chunk
-                        if len(data) > limit:
-                            raise HTTPException(413, 'That image file is too large')
-                    return bytes(data), reply.headers.get('content-type', '')
+                    with open(to, 'wb') if to else io.BytesIO() as out:
+                        async for chunk in reply.aiter_bytes():
+                            out.write(chunk)
+                            if out.tell() > limit:
+                                raise HTTPException(413, 'That image file is too large')
+                        return None if to else out.getvalue(), reply.headers.get('content-type', '')
             except httpx.HTTPError as error:
                 raise HTTPException(502, 'The image could not be downloaded') from error
     raise HTTPException(502, 'The image site keeps redirecting')
@@ -185,15 +221,22 @@ async def thumbnail(source, key):
 
 
 def keep(folder, data, facts):
-    """Store one image in the album folder as a printable file plus screen-size copies."""
+    """Store one image in the album folder as a printable file plus screen-size copies.
+
+    `data` is the image itself, or the path of a file, which is then gone.
+    """
     folder.mkdir(exist_ok=True)
     key = str(uuid.uuid4())
     raw, drawn = folder / f'{key}.raw', folder / f'{key}.drawn'
     try:
-        raw.write_bytes(data)
+        if isinstance(data, bytes):
+            raw.write_bytes(data)
+        else:
+            data.replace(raw)
         source = raw
-        head = data[:4096].lstrip(b'\xef\xbb\xbf \t\r\n')
-        if head.startswith(b'<') and b'<svg' in data[:65536].lower():
+        with open(raw, 'rb') as file:
+            head = file.read(65536).lstrip(b'\xef\xbb\xbf \t\r\n')
+        if head.startswith(b'<') and b'<svg' in head.lower():
             subprocess.run([sys.executable, str(Path(__file__).with_name('svg.py')),
                             str(raw), str(drawn)], check=True, timeout=60, capture_output=True)
             source = drawn
@@ -212,7 +255,7 @@ def keep(folder, data, facts):
         raw.unlink(missing_ok=True)
         drawn.unlink(missing_ok=True)
     record = {**facts, 'id': key, 'w': size[0], 'h': size[1], 'added': time.time()}
-    (folder / f'{key}.json').write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
+    safekeeping.write(folder / f'{key}.json', record)  # last: `listing` sees only finished ones
     return record
 
 

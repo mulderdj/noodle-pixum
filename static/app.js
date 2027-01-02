@@ -1,5 +1,6 @@
 import { SLIDERS, combine, tidy } from './adjust.js';
 import { PRINTED, artist, el } from './draw.js';
+import { faceMetrics, foldOf, textZones } from './geometry.js';
 import { GAP, MARGIN, arrangements, chapters, divide, focus, share } from './layouts.js';
 
 const $ = (id) => document.getElementById(id);
@@ -12,7 +13,7 @@ const me = uid();
 let project, shops = {}, key = '0', selected = new Set(), cropping = null, clipboard = [];
 const { sheetSize, hasSide, area, order, label, artwork, info, aspect, cover, bleed, bled, backdrop, drawItem, drawSheet, pageOf } = artist({
   album: () => project, page: () => key, source: (asset, size) => source(asset, size),
-  resized: () => { snapshot = state(); touch(); draw(); },
+  resized: () => { learned(); draw(); },
 });
 let past = [], future = [], snapshot = '', dirty = false, saving = null, saveTimer, scale = 1;
 
@@ -106,6 +107,7 @@ const open = guarded(async (id) => {
   project.styles ||= clone(STYLES);
   notes = []; loadNotes();
   snapshot = state();
+  loadFonts();
   $('home').hidden = true;
   $('editor').hidden = false;
   $('title').value = project.name;
@@ -123,12 +125,14 @@ const spread = () => project.spreads[key];
 const items = () => spread().items;
 const chosen = () => items().filter((i) => selected.has(i.id));
 const lastKey = () => String(Math.max(...Object.keys(project.spreads).filter((k) => k !== 'cover').map(Number)));
+/* Sizes of photos that were looked up are no change to undo, and no reason to save. */
+function learned() { snapshot = JSON.stringify({ ...JSON.parse(snapshot), photos: project.photos }); }
 function commit() {
   const now = state();
   if (now !== snapshot) {
     past.push(snapshot);
     if (past.length > 200) past.shift();
-    future = [];
+    future.length = 0;
     snapshot = now;
     touch();
   }
@@ -144,6 +148,7 @@ let failing = false;
 const autosave = () => flush().catch((e) => { if (!failing && e.status !== 409) toast(e.message); failing = true; });
 window.addEventListener('online', () => { if (dirty) autosave(); });
 function travel(from, to) {
+  settle();
   if (!from.length) return;
   to.push(snapshot);
   snapshot = from.pop();
@@ -186,6 +191,8 @@ $('keep-mine').onclick = guarded(async () => {
   toast('This is the copy with your changes.');
 });
 $('take-theirs').onclick = () => { $('conflict').close(); open(project.id); };
+$('conflict').addEventListener('cancel', (e) => e.preventDefault()); // one of the two has to be chosen
+$('conflict').addEventListener('keydown', (e) => { if (e.key === 'Escape') e.preventDefault(); });
 $('undo').onclick = () => travel(past, future);
 $('redo').onclick = () => travel(future, past);
 $('title').onchange = () => { project.name = $('title').value.trim() || project.name; $('title').value = project.name; commit(); };
@@ -200,16 +207,18 @@ const source = (asset, size) => (artwork(asset) ? `api/projects/${project.id}/ar
 const versions = new Map();
 let lost = new Set(); // photos that are no longer in Noodle
 const details = new Map(); // faces, place and description of each photo, as Noodle has them now
-let checking = null;
-const checkPhotos = () => (checking ||= readPhotos().finally(() => { checking = null; }));
-async function readPhotos() {
+let checking = null, checked = 0;
+const checkPhotos = (only) => (checking ||= readPhotos(only).finally(() => { checking = null; }));
+async function readPhotos(only) {
   const mine = project;
-  if (!mine.photos.length) return;
+  const list = mine.photos.filter((p) => !only || only.includes(p.id));
+  if (!only) checked = Date.now();
+  if (!list.length) return;
   try {
-    const facts = await api('photos/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mine.photos.map((p) => p.id)) });
+    const { facts, missing } = await api('photos/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(list.map((p) => p.id)) });
     let changed = false, resized = false;
     if (mine !== project) return;
-    lost = new Set(Object.keys(facts).length ? mine.photos.map((p) => p.id).filter((id) => !facts[id]) : []);
+    lost = new Set([...missing, ...[...lost].filter((id) => !facts[id])]);
     for (const p of mine.photos) {
       const now = facts[p.id];
       if (!now) continue;
@@ -220,38 +229,42 @@ async function readPhotos() {
       if (now.w && now.h && (now.w !== p.w || now.h !== p.h)) { p.w = now.w; p.h = now.h; resized = true; }
     }
     if ($('editor').hidden || !(changed || resized)) return;
-    if (resized) { snapshot = state(); touch(); }
+    if (resized) learned();
     drawAll();
   } catch { /* Noodle is unreachable: keep showing what we have. */ }
 }
 /* Wait until the details of all photos are known, or cannot be had. */
 async function knowPhotos() {
-  for (let n = 0; n < 2 && project.photos.some((p) => !details.has(p.id) && !lost.has(p.id)); n++) { toast('Looking up the photos…'); await checkPhotos(); }
+  for (let n = 0; n < 3 && project.photos.some((p) => !details.has(p.id) && !lost.has(p.id)); n++) { toast('Looking up the photos…'); await checkPhotos(); }
 }
 
 /* ---------- Faces ---------- */
 const facesOf = (i) => (i.asset && details.get(i.asset)?.faces) || [];
-/* Where each face lands on the sheet, in mm, and how much of it is inside the frame. */
+/* The part of a sheet that stays when it is cut. The inside of the cover is not printed. */
+function kept(k) {
+  const { w, h } = sheetSize(k), x = hasSide(k, 'left') ? 0 : w / 2;
+  return { x, y: 0, w: (hasSide(k, 'right') ? w : w / 2) - x, h };
+}
 function facesIn(i, k) {
-  const f = bled(i, k), full = cover(f), x = f.x + (f.w - full.w) * i.fx, y = f.y + (f.h - full.h) * i.fy;
-  const part = (a, b, lo, hi) => Math.max(0, Math.min(b, hi) - Math.max(a, lo)) / (b - a);
-  return facesOf(i).map(([x1, y1, x2, y2]) => {
-    const [a, b, c, d] = [x + x1 * full.w, y + y1 * full.h, x + x2 * full.w, y + y2 * full.h];
-    return { x: a, r: c, seen: part(a, c, f.x, f.x + f.w) * part(b, d, f.y, f.y + f.h) };
-  });
+  const f = bled(i, k);
+  return faceMetrics(facesOf(i), f, cover(f), kept(k), foldOf(project.book, k));
 }
 /* A better place for a photo of which faces are cut off, if there is one. */
 function better(i, k) {
   if (facesIn(i, k).every((f) => f.seen > 0.98)) return null;
-  const f = bled(i, k), full = cover(f), to = focus(facesOf(i), f.w / full.w, f.h / full.h);
+  const f = bled(i, k), full = cover(f), stays = kept(k), to = {};
+  const window = i.r % 360 ? f : { x: Math.max(f.x, stays.x), y: Math.max(f.y, stays.y), r: Math.min(f.x + f.w, stays.x + stays.w), b: Math.min(f.y + f.h, stays.y + stays.h) };
+  const w = (window.r ?? f.x + f.w) - window.x, h = (window.b ?? f.y + f.h) - window.y;
+  const wish = focus(facesOf(i), w / full.w, h / full.h); // for what is left after cutting; the frame itself is larger
+  for (const [name, side, at, size] of [['fx', 'w', 'x', w], ['fy', 'h', 'y', h]]) {
+    const play = full[side] - f[side];
+    to[name] = play < 0.01 ? 0.5 : clamp((wish[name] * (full[side] - size) - (window[at] - f[at])) / play, 0, 1);
+  }
   const total = (n) => facesIn(n, k).reduce((sum, x) => sum + x.seen, 0);
   return total({ ...i, ...to }) > total(i) + 0.02 ? to : null;
 }
 const keepFaces = (i, k = key) => Object.assign(i, better(i, k));
-const onFold = (i, k) => {
-  const middle = sheetSize(k).w / 2;
-  return i.r % 360 === 0 && facesIn(i, k).some((f) => f.seen > 0.5 && f.x < middle - 1 && f.r > middle + 1);
-};
+const onFold = (i, k) => facesIn(i, k).some((f) => f.fold);
 const allPhotos = () => order().flatMap((k) => project.spreads[k].items.filter((i) => i.type === 'photo' && i.asset).map((i) => [i, k]));
 
 /* ---------- Words from the photos ---------- */
@@ -268,9 +281,9 @@ function wordsFor(asset) {
 const styled = (id) => { const s = project.styles.find((n) => n.id === id) || STYLES.find((n) => n.id === id); return { ...lookOf(s), style: project.styles.includes(s) ? id : null }; };
 /* Put a caption under a photo. Where there is no room, the photo gets a little lower. */
 function caption(i, text) {
-  const { w, h } = sheetSize(), middle = w / 2, left = middle - i.x, right = i.x + i.w - middle;
+  const { w, h } = sheetSize(), [lo, hi] = foldOf(project.book, key), left = lo - i.x, right = i.x + i.w - hi;
   let from = Math.max(i.x, 5), to = Math.min(i.x + i.w, w - 5);
-  if (left > 1 && right > 1) { if (left > right) to = Math.min(to, middle - 5); else from = Math.max(from, middle + 5); }
+  if (left > 1 && right > 1) { if (left > right) to = Math.min(to, lo - 5); else from = Math.max(from, hi + 5); }
   const t = { ...makeText({ x: round(from), y: 0, w: round(to - from), h: 1 }), ...styled('caption'), text };
   const line = t.size * 25.4 / 72 * 1.2;
   for (let n = 1; n <= 4; n++) { t.h = round(line * n + 0.5); if (!overflows(t)) break; }
@@ -296,7 +309,12 @@ function captionPanel(photos) {
   } }, el('option', { value: '', textContent: 'Choose…' }), ...kinds.map((n) => el('option', { value: n, textContent: photos.length === 1 ? `${n}: ${words[0][n].slice(0, 40)}` : n })));
   return [el('label', {}, 'Add caption', select)];
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden && project && !$('editor').hidden) { checkPhotos(); loadNotes(); } });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !project || $('editor').hidden) return;
+  // Maybe a photo on these pages was just edited in Noodle. Asking for the whole book takes longer.
+  checkPhotos(Date.now() - checked > 5 * 60e3 ? undefined : [...items(), ...Object.values(spread().background.images)].map((i) => i.asset));
+  loadNotes();
+});
 const dpi = (i) => { const p = info(i.asset); return p?.w ? 25.4 * Math.min(p.w / i.w, p.h / i.h) / i.zoom : null; };
 function setBackdrop(i, side) {
   const { images } = spread().background;
@@ -310,24 +328,26 @@ function setBackdrop(i, side) {
 /* ---------- Canvas ---------- */
 let sheet, overlay;
 function draw() {
-  if (tidy()) stripCache.clear();
+  tidy();
   const stage = $('stage'), { w, h } = sheetSize();
   const fit = Math.min((stage.clientWidth - 76) / w, (stage.clientHeight - 76) / h);
   scale = Math.max(0.5, fit) * Number($('zoom').value);
   sheet = drawSheet(key, scale, 'preview');
-  sheet.append(el('div', { className: 'fold', style: { left: '50%' } }));
+  const [lo, hi] = foldOf(project.book, key);
+  sheet.append(el('div', { className: hi - lo > 0.5 ? 'spine' : 'fold', style: { left: `${lo * scale}px`, width: `${(hi - lo) * scale}px` } }));
   sheet.append(el('div', { className: 'trim', style: { boxShadow: `0 0 0 ${bleed(key) * scale}px var(--cut)` } }));
   const m = safe() * scale;
   for (const side of ['left', 'right']) {
+    const space = area(key, side);
     if (hasSide(key, side)) sheet.append(el('div', { className: 'safe', style: {
-      left: side === 'left' ? `${m}px` : `calc(50% + ${m}px)`, width: `calc(50% - ${2 * m}px)`, top: `${m}px`, bottom: `${m}px` } }));
+      left: `${space.x * scale + m}px`, width: `${space.w * scale - 2 * m}px`, top: `${m}px`, bottom: `${m}px` } }));
   }
   overlay = el('div');
   sheet.append(overlay, ruler('x'), ruler('y'));
   sheet.onpointerdown = press;
   sheet.ondblclick = (e) => {
     const item = hit(e);
-    if (item?.type === 'photo' && item.asset) { cropping = item.id; selected = new Set([item.id]); draw(); drawPanel(); toast('Drag to move the photo in its frame, scroll to zoom. Press Esc when done.'); }
+    if (item?.type === 'photo' && item.asset) crop(item);
     if (item?.type === 'text') $('panel').querySelector('textarea')?.select();
   };
   sheet.ondragover = (e) => { e.preventDefault(); mark(hit(e)); };
@@ -431,6 +451,8 @@ function track(event, move, done) {
   event.preventDefault(); event.stopPropagation();
   $('stage').focus({ preventScroll: true });
   const from = point(event), id = event.pointerId;
+  // The sheet stays while the items on it are drawn again.
+  try { sheet.setPointerCapture(id); } catch { /* This pointer is gone already. */ }
   let moved = false;
   const onMove = (e) => {
     if (e.pointerId !== id) return;
@@ -456,7 +478,8 @@ function union(list) {
   return { x: Math.min(...all.map((b) => b.x)), y: Math.min(...all.map((b) => b.y)), r: Math.max(...all.map((b) => b.r)), b: Math.max(...all.map((b) => b.b)) };
 }
 function snapLines(except, own = true) {
-  const { w, h } = sheetSize(), x = [0, 5, w / 4, w / 2 - 5, w / 2, w / 2 + 5, w * 3 / 4, w - 5, w], y = [0, 5, h / 2, h - 5, h];
+  const { w, h } = sheetSize(), [lo, hi] = foldOf(project.book, key);
+  const x = [0, 5, lo / 2, lo - 5, lo, w / 2, hi, hi + 5, (hi + w) / 2, w - 5, w], y = [0, 5, h / 2, h - 5, h];
   if (own) { x.push(...guides().x); y.push(...guides().y); }
   for (const i of items()) {
     if (except.has(i.id)) continue;
@@ -556,7 +579,18 @@ function pan(e, i) {
     refresh([i]);
   }, (moved) => moved && commit());
 }
-let wheelTimer;
+function crop(i) {
+  cropping = i.id; selected = new Set([i.id]);
+  draw(); drawPanel();
+  toast('Drag to move the photo in its frame, scroll to zoom. Press Esc when done.');
+}
+let wheelTimer = 0;
+/* Zooming with the wheel is one change, made when the wheel stops or something else happens. */
+function settle() {
+  if (!wheelTimer) return;
+  clearTimeout(wheelTimer); wheelTimer = 0;
+  commit();
+}
 $('stage').addEventListener('wheel', (e) => {
   const i = cropping && items().find((n) => n.id === cropping);
   if (!i) return;
@@ -564,14 +598,14 @@ $('stage').addEventListener('wheel', (e) => {
   i.zoom = round(clamp(i.zoom * Math.exp(-e.deltaY / 800), 1, 10));
   refresh([i]);
   clearTimeout(wheelTimer);
-  wheelTimer = setTimeout(commit, 300);
+  wheelTimer = setTimeout(settle, 300);
 }, { passive: false });
 
 /* ---------- Adding ---------- */
 const freeSide = () => (hasSide(key, 'left') && key !== 'cover' ? 'left' : 'right');
 function centre(w, h) {
-  const size = sheetSize(), middle = size.w * (freeSide() === 'left' ? 0.25 : 0.75);
-  return { x: round(middle - w / 2), y: round((size.h - h) / 2), w: round(w), h: round(h) };
+  const space = area(key, freeSide());
+  return { x: round(space.x + (space.w - w) / 2), y: round((space.h - h) / 2), w: round(w), h: round(h) };
 }
 function add(item) { items().push(item); selected = new Set([item.id]); cropping = null; commit(); }
 function placePhoto(asset, at, target) {
@@ -789,9 +823,13 @@ $('link-stop').onclick = guarded(async () => {
   await api(`projects/${project.id}/share`, { method: 'DELETE' });
   await loadNotes();
 });
-$('link-copy').onclick = () => {
-  $('link').select(); // the clipboard API only works on localhost and https
-  toast(document.execCommand('copy') ? 'Link copied' : 'Copy the selected link yourself');
+$('link-copy').onclick = async () => {
+  const input = $('link');
+  let done = false;
+  try { await navigator.clipboard.writeText(input.value); done = true; } catch { /* It only works on localhost and https. */ }
+  input.focus();
+  input.setSelectionRange(0, input.value.length);
+  toast(done || document.execCommand('copy') ? 'Link copied' : 'Copy the selected link yourself');
 };
 
 /* ---------- All pages ---------- */
@@ -819,7 +857,13 @@ function drawOverview() {
       node.ondragleave = () => over(false);
       node.ondrop = (e) => { e.preventDefault(); if (carried && carried !== k) reorder(carried, k); };
     }
-    return node;
+    const page = el('div', { className: 'page' }, node);
+    if (movable(k)) { // also for fingers, which cannot drag here
+      const keys = order().filter(movable), n = keys.indexOf(k);
+      const move = (text, name, to) => { const b = button(text, () => reorder(k, to), name); b.ariaLabel = `${name}: ${label(k)}`; b.disabled = !to; return b; };
+      page.append(row(move('←', 'Move earlier', keys[n - 1]), move('→', 'Move later', keys[n + 1])));
+    }
+    return page;
   }));
   grid.scrollTop = at;
 }
@@ -1012,7 +1056,7 @@ function itemPanel(i) {
         choice('Down', i.valign, ['top', 'middle', 'bottom'], (v) => { i.valign = v; }),
         field('Bold', 'checkbox', i.bold, (v) => { i.bold = v; }),
         field('Italic', 'checkbox', i.italic, (v) => { i.italic = v; })),
-      el('p', { textContent: 'Use a font that Fotowelt also has. Line breaks can differ slightly, so check them there.' }));
+      el('p', { textContent: project.print ? `The file will hold the font ${PRINTED[i.font] || 'Liberation Sans'}.` : 'Use a font that Fotowelt also has. Line breaks can differ slightly, so check them there.' }));
   } else if (i.type === 'photo') {
     const art = artwork(i.asset);
     parts.push(el('h3', { textContent: art ? 'Artwork' : i.asset ? 'Photo' : 'Empty frame' }));
@@ -1024,6 +1068,7 @@ function itemPanel(i) {
       parts.push(field('Zoom', 'range', i.zoom, (v) => { i.zoom = v; }, { min: 1, max: 5, step: 0.01 }),
         field('Move across', 'range', i.fx, (v) => { i.fx = v; }, { min: 0, max: 1, step: 0.01 }),
         field('Move down', 'range', i.fy, (v) => { i.fy = v; }, { min: 0, max: 1, step: 0.01 }),
+        row(button(cropping === i.id ? 'Done moving' : 'Move in the frame', () => { if (cropping === i.id) { cropping = null; drawOverlay(); drawPanel(); } else crop(i); })),
         row(button('Show whole photo', () => { const h = round(i.w / aspect(i.asset)); i.y = round(i.y + (i.h - h) / 2); i.h = h; i.zoom = 1; commit(); }),
           button('Empty the frame', () => { i.asset = null; i.adjust = null; commit(); })),
         adjustPanel('Adjust', [i]), el('h3', { textContent: 'Use as background' }), row(...(key === 'cover' ? [button('Whole cover', () => setBackdrop(i, 'both'))]
@@ -1127,11 +1172,21 @@ function drawTray() {
     const node = thumb(p, () => { const one = chosen(); placePhoto(p.id, null, one.length === 1 && one[0].type === 'photo' && !one[0].asset ? one[0] : null); }, used.get(p.id));
     node.draggable = true;
     node.ondragstart = (e) => { e.dataTransfer.setData('text/plain', p.id); e.dataTransfer.effectAllowed = 'copy'; };
-    return node;
+    if (tab !== 'art' || used.get(p.id)) return node;
+    const drop = button('×', guarded(async () => {
+      if (!confirm(`Delete “${p.name}” from this album? Undo and earlier versions can then no longer show it.`)) return;
+      await flush();
+      await api(`projects/${project.id}/art/${p.id}`, { method: 'DELETE' });
+      project.art = project.art.filter((a) => a !== p);
+      drawTray();
+    }), 'Delete this artwork');
+    drop.className = 'drop';
+    drop.ariaLabel = `Delete ${p.name}`;
+    return el('div', { className: 'tile' }, node, drop);
   }));
 }
 $('unused').onchange = drawTray;
-function show(k) { key = k; selected.clear(); cropping = null; $('side').value = hasSide(k, 'left') ? 'left' : 'right'; drawAll(); }
+function show(k) { settle(); key = k; selected.clear(); cropping = null; $('side').value = hasSide(k, 'left') ? 'left' : 'right'; drawAll(); }
 const stripCache = new Map();
 function drawStrip() {
   const nodes = order().map((k) => {
@@ -1150,7 +1205,12 @@ function drawStrip() {
     return node;
   });
   const strip = $('strip'), at = strip.scrollLeft;
-  strip.replaceChildren(...nodes);
+  nodes.forEach((node, n) => { // leave the others alone, so that one change does not lay out all pages
+    const old = strip.children[n];
+    if (!old) strip.append(node); else if (old !== node) old.replaceWith(node);
+  });
+  while (strip.children.length > nodes.length) strip.lastChild.remove();
+  for (const k of stripCache.keys()) if (!project.spreads[k]) stripCache.delete(k);
   strip.scrollLeft = at;
 }
 function drawAll() {
@@ -1164,7 +1224,7 @@ new ResizeObserver(() => { if (project && !$('editor').hidden) draw(); }).observ
 
 /* ---------- Keyboard ---------- */
 /* The panel is drawn again after each change, so put the focus back, or on with Tab. */
-const controls = () => [...$('panel').querySelectorAll('input, select, textarea, button, summary')].filter((n) => !n.disabled && n.checkVisibility());
+const controls = () => [...$('panel').querySelectorAll('input, select, textarea, button, summary')].filter((n) => !n.disabled && (n.checkVisibility ? n.checkVisibility() : n.offsetParent));
 $('panel').addEventListener('keydown', (e) => {
   const at = controls().indexOf(e.target);
   if (e.key === 'Escape' && selected.size === 1) {
@@ -1355,51 +1415,64 @@ $('change-cancel').onclick = () => $('changing').close();
 
 /* ---------- Export ---------- */
 $('close').onclick = () => $('exporting').close();
-/* Does a text need more room than its box? Measured at 4 pixels per mm. */
+/* Does a text need more room than its box? Measured at 4 pixels per mm, apart from the page,
+   which then does not have to be laid out again for each text. */
+const meter = document.body.appendChild(el('div', { style: { position: 'fixed', left: 0, top: 0, visibility: 'hidden', pointerEvents: 'none', contain: 'layout style' } }));
 function overflows(i) {
   const node = drawItem({ ...i, r: 0 }, 4, 'preview'), text = node.firstElementChild;
-  Object.assign(node.style, { visibility: 'hidden', left: 0, top: 0 });
+  Object.assign(node.style, { left: 0, top: 0 });
   Object.assign(text.style, { position: 'static', overflow: 'visible' });
-  document.body.append(node);
+  meter.append(node);
   const over = text.offsetHeight > i.h * 4 + 4 || text.scrollWidth > i.w * 4 + 4;
   node.remove();
   return over;
 }
 const title = (k) => (k === 'cover' ? 'Cover' : `Page${label(k).includes('–') ? 's' : ''} ${label(k)}`);
 const nameOf = (asset) => (info(asset)?.name ? `“${info(asset).name}”` : 'a photo');
-function problems(light = []) {
-  const found = [], blank = [], credits = new Map(), first = new Map();
+/* `shop` tells how it turns out in another shop: see /preflight. */
+function problems(light = [], shop = { texts: [], dpi: [] }) {
+  const found = [], blank = [], credits = new Map(), first = new Map(), texts = new Map(shop.texts.map((t) => [t.item, t]));
   for (const k of order()) {
     const { items: list, background } = project.spreads[k], size = sheetSize(k);
     const add = (text, item) => found.push({ text: `${title(k)}: ${text}`, page: k, item });
-    const picture = (i, name, item) => {
-      const sharp = dpi(i), art = artwork(i.asset);
+    const picture = (i, name, item, side) => {
+      const sharp = shop.dpi.find((d) => d.page === k && (item ? d.item === item : d.side === side))?.dpi ?? dpi(i), art = artwork(i.asset);
       if (lost.has(i.asset)) add(`${name} is no longer in Noodle`, item);
       else if (sharp && sharp < 150) add(`${name} prints at only ${Math.round(sharp)} dpi and may look blurry`, item);
       if (art?.credit && !credits.has(art.id)) credits.set(art.id, { text: `Name the maker somewhere in the book: “${art.name}” by ${art.by || 'unknown'}, ${art.license}, ${art.page}`, page: k, item });
     };
-    for (const [side, image] of Object.entries(background.images)) picture(backdrop(k, side), 'the background image');
+    const people = (i, name, item) => {
+      const faces = facesIn(i, k);
+      if (faces.some((f) => f.seen > 0.1 && f.seen < 0.85)) add(`a face in ${name} is cut off`, item);
+      if (faces.some((f) => f.fold)) add(`a face in ${name} is on the ${k === 'cover' ? 'spine' : 'fold'}`, item);
+    };
+    // The cover often repeats a photo from the book, and artwork is meant to be repeated.
+    const repeat = (asset, name, item) => {
+      if (k === 'cover' || artwork(asset)) return;
+      if (first.has(asset)) add(first.get(asset) === k ? `${name} is used twice` : `${name} is also on ${title(first.get(asset)).toLowerCase()}`, item);
+      else first.set(asset, k);
+    };
+    for (const side of Object.keys(background.images)) {
+      repeat(background.images[side].asset, nameOf(background.images[side].asset));
+      picture(backdrop(k, side), 'the background image', undefined, side);
+      people(backdrop(k, side), 'the background image');
+    }
     for (const i of list) {
       if (i.type === 'photo' && !i.asset) add('an empty photo frame will be left out', i.id);
       else if (i.type === 'photo') {
-        const name = nameOf(i.asset), faces = facesIn(i, k);
+        const name = nameOf(i.asset);
         picture(bled(i, k), name, i.id);
-        if (faces.some((f) => f.seen > 0.1 && f.seen < 0.85)) add(`a face in ${name} is cut off`, i.id);
-        if (onFold(i, k)) add(`a face in ${name} is on the ${k === 'cover' ? 'spine' : 'fold'}`, i.id);
-        // The cover often repeats a photo from the book, and artwork is meant to be repeated.
-        if (k !== 'cover' && !artwork(i.asset)) {
-          if (first.has(i.asset)) add(first.get(i.asset) === k ? `${name} is used twice` : `${name} is also on ${title(first.get(i.asset)).toLowerCase()}`, i.id);
-          else first.set(i.asset, k);
-        }
+        people(i, name, i.id);
+        repeat(i.asset, name, i.id);
       }
       else if (i.type === 'text' && i.text.trim()) {
-        const b = bounds(i), name = `the text “${i.text.trim().slice(0, 30)}”`;
+        const name = `the text “${i.text.trim().slice(0, 30)}”`, fold = k === 'cover' ? 'spine' : 'fold', printed = texts.get(i.id);
         if (i.text === 'Your text' || i.text === 'Caption') add(`${name} is still the example`, i.id);
-        if (overflows(i)) add(`${name} does not fit in its box`, i.id);
-        const edge = safe() - 0.1;
+        if (overflows(i) || printed?.full) add(`${name} does not fit in its box`, i.id);
+        if (printed?.unknown) add(`${name} has characters that cannot be printed`, i.id);
         if (project.print && !PRINTED[i.font]) add(`${name} is in ${i.font}, which cannot go into the file, so it prints in Liberation Sans`, i.id);
-        if (b.x < edge || b.y < edge || b.r > size.w - edge || b.b > size.h - edge) add(`${name} is too close to the edge`, i.id);
-        else if (b.x < size.w / 2 - 0.1 && b.r > size.w / 2 + 0.1) add(`${name} runs across the ${k === 'cover' ? 'spine' : 'fold'}`, i.id);
+        const wrong = { edge: 'is too close to the edge', near: `is too close to the ${fold}`, across: `runs across the ${fold}` };
+        for (const zone of textZones(bounds(i), size, foldOf(project.book, k), safe())) add(`${name} ${wrong[zone]}`, i.id);
       }
     }
     for (const side of k === 'cover' ? ['both'] : ['left', 'right'].filter((n) => hasSide(k, n))) {
@@ -1410,8 +1483,10 @@ function problems(light = []) {
     }
   }
   for (const l of light) {
-    const [part, colour] = l.white > l.black ? [l.white, 'white'] : [l.black, 'black'];
-    found.push({ text: `${title(l.page)}: the adjustment makes ${Math.round(part * 100)}% of ${nameOf(l.asset)} completely ${colour}`, page: l.page, item: l.item });
+    const plain = Math.max(l.white, l.black), name = nameOf(l.asset);
+    const text = plain >= 0.05 ? `the adjustment makes ${Math.round(plain * 100)}% of ${name} completely ${l.white > l.black ? 'white' : 'black'}`
+      : `the adjustment makes a colour too strong in ${Math.round(l.color * 100)}% of ${name}, so detail is lost`;
+    found.push({ text: `${title(l.page)}: ${text}`, page: l.page, item: l.item });
   }
   const runs = []; // 1, 2, 3, 5 reads as 1–3, 5
   for (const [, n] of blank) { if (runs.at(-1)?.[1] === n - 1) runs.at(-1)[1] = n; else runs.push([n, n]); }
@@ -1483,8 +1558,8 @@ function drawSizes() {
   $('sizes').replaceChildren(...parts);
 }
 /* Fonts load when they are first used, and a text has no right size before that. */
-const loadFonts = () => Promise.all(!project.print ? [] : order().flatMap((k) => project.spreads[k].items.filter((i) => i.type === 'text')
-  .map((i) => document.fonts.load(`${i.italic ? 'italic' : 'normal'} ${i.bold ? 700 : 400} 12px "${PRINTED[i.font] || 'Liberation Sans'}"`).catch(() => {}))));
+const loadFonts = () => Promise.all([...project.styles, ...order().flatMap((k) => project.spreads[k].items.filter((i) => i.type === 'text'))]
+  .map((i) => document.fonts.load(`${i.italic ? 'italic' : 'normal'} ${i.bold ? 700 : 400} 12px "${PRINTED[i.font] || 'Liberation Sans'}"`).catch(() => {})));
 const askExport = guarded(async () => {
   const mine = project;
   drawSizes();
@@ -1497,9 +1572,9 @@ const askExport = guarded(async () => {
   if (!$('exporting').open) $('exporting').showModal();
   const turn = exportTurn += 1;
   await flush();
-  const [light] = await Promise.all([api(`projects/${project.id}/light`).catch(() => []), knowPhotos(), loadFonts()]);
+  const [light, shop] = await Promise.all([api(`projects/${project.id}/light`).catch(() => []), api(`projects/${project.id}/preflight`).catch(() => undefined), knowPhotos(), loadFonts()]);
   if (mine !== project || turn !== exportTurn || !$('exporting').open) return;
-  const found = problems(light);
+  const found = problems(light, shop);
   $('progress').textContent = found.length ? `${found.length} thing${found.length > 1 ? 's' : ''} to check first. Click one to go to it.` : 'The check found no problems.';
   showProblems(found);
 });

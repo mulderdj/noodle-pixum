@@ -61,3 +61,15 @@ def fit(spreads, old, new, artwork=()):
         for item in spread['items']:
             _fit_item(item, sx, sy, width, old[name[1]], item.get('asset') in artwork)
     return result, lost
+
+
+def helpers(data, old, new):
+    """The guides and text styles of an album, scaled along with its pages."""
+    guides, styles = copy.deepcopy(data.get('guides')), copy.deepcopy(data.get('styles'))
+    for key, width, height in (('pages', 'width', 'height'), ('cover', 'coverWidth', 'coverHeight')):
+        for axis, name in (('x', width), ('y', height)) if guides else ():
+            guides[key][axis] = [round(v * new[name] / old[name], 2) for v in guides[key][axis]]
+    both = min(new['width'] / old['width'], new['height'] / old['height'])
+    for style in styles or []:
+        style['size'] = min(400, max(4, round(style['size'] * both)))
+    return {'guides': guides, 'styles': styles}

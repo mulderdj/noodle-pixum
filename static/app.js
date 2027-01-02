@@ -1,6 +1,8 @@
 import { SLIDERS, combine, filter, tidy } from './adjust.js';
 
 const $ = (id) => document.getElementById(id);
+import { GAP, MARGIN, arrangements, divide } from './layouts.js';
+
 const el = (tag, props = {}, ...kids) => {
   const node = document.createElement(tag);
   const { style, ...rest } = props;
@@ -103,6 +105,8 @@ const open = guarded(async (id) => {
   key = '0'; selected.clear(); cropping = null; past = []; future = []; dirty = false;
   // Wait a moment for Noodle's latest versions, so that pictures are not loaded twice.
   await Promise.race([checkPhotos(), new Promise((done) => setTimeout(done, 1500))]);
+  project.guides ||= { pages: { x: [], y: [] }, cover: { x: [], y: [] } };
+  project.styles ||= clone(STYLES);
   snapshot = state();
   $('home').hidden = true;
   $('editor').hidden = false;
@@ -116,7 +120,7 @@ const open = guarded(async (id) => {
 $('back').onclick = guarded(async () => { await flush(); showHome(); });
 
 /* ---------- State, undo, autosave ---------- */
-const state = () => JSON.stringify({ name: project.name, photos: project.photos, spreads: project.spreads, adjust: project.adjust || null });
+const state = () => JSON.stringify({ name: project.name, photos: project.photos, spreads: project.spreads, adjust: project.adjust || null, guides: project.guides, styles: project.styles });
 const spread = () => project.spreads[key];
 const items = () => spread().items;
 const chosen = () => items().filter((i) => selected.has(i.id));
@@ -330,7 +334,7 @@ function draw() {
       left: side === 'left' ? `${m}px` : `calc(50% + ${m}px)`, width: `calc(50% - ${2 * m}px)`, top: `${m}px`, bottom: `${m}px` } }));
   }
   overlay = el('div');
-  sheet.append(overlay);
+  sheet.append(overlay, ruler('x'), ruler('y'));
   sheet.onpointerdown = press;
   sheet.ondblclick = (e) => {
     const item = hit(e);
@@ -350,8 +354,37 @@ function draw() {
 function mark(item) {
   for (const n of sheet.querySelectorAll('.item')) n.classList.toggle('drop', item?.type === 'photo' && n.dataset.id === item.id);
 }
-function drawOverlay(guides = []) {
+const guides = () => project.guides[key === 'cover' ? 'cover' : 'pages'];
+/* Drag a guide, or a new one out of a ruler. Dropped outside the page it is gone. */
+function pullGuide(e, axis, n = guides()[axis].length) {
+  if (e.button) return;
+  const list = guides()[axis], end = sheetSize()[axis === 'x' ? 'w' : 'h'], lines = snapLines(new Set(), false)[axis];
+  track(e, (dx, dy, ev, p) => {
+    const snapped = ev.altKey ? null : snapTo([p[axis]], lines);
+    list[n] = snapped ? snapped.at : Math.round(p[axis] * 2) / 2;
+    drawOverlay();
+  }, (moved) => {
+    if (!moved) return;
+    if (!(list[n] >= 0 && list[n] <= end)) list.splice(n, 1);
+    else if (list.length > 50) { list.pop(); toast('There is room for 50 guides'); }
+    commit();
+  });
+}
+function ruler(axis) {
+  const size = sheetSize()[axis === 'x' ? 'w' : 'h'], turn = axis === 'x' ? '90deg' : '180deg';
+  const node = el('div', { className: `ruler ${axis}`, title: 'Drag a guide from here onto the page', style: { backgroundImage: `repeating-linear-gradient(${turn}, currentColor 0 1px, transparent 1px ${10 * scale}px)` } });
+  for (let at = 50; at < size; at += 50) node.append(el('span', { textContent: at, style: { [axis === 'x' ? 'left' : 'top']: `${at * scale}px` } }));
+  // The top ruler gives lines that lie flat, the left one gives upright lines.
+  node.onpointerdown = (e) => pullGuide(e, axis === 'x' ? 'y' : 'x');
+  return node;
+}
+function drawOverlay(snaps = []) {
   overlay.replaceChildren();
+  for (const axis of ['x', 'y']) guides()[axis].forEach((at, n) => {
+    const line = el('div', { className: `own ${axis}`, title: 'Drag to move, or off the page to remove', style: { [axis === 'x' ? 'left' : 'top']: `${at * scale}px` } }, el('span', { textContent: `${round(at)} mm` }));
+    line.onpointerdown = (e) => pullGuide(e, axis, n);
+    overlay.append(line);
+  });
   for (const i of chosen()) {
     const box = el('div', { className: `box${cropping === i.id ? ' crop' : ''}`, style: {
       left: `${i.x * scale}px`, top: `${i.y * scale}px`, width: `${i.w * scale}px`, height: `${i.h * scale}px`, transform: `rotate(${i.r}deg)` } });
@@ -367,15 +400,15 @@ function drawOverlay(guides = []) {
     }
     overlay.append(box);
   }
-  for (const g of guides) {
+  for (const g of snaps) {
     overlay.append(el('div', { className: 'guide', style: g.axis === 'x'
       ? { left: `${g.at * scale}px`, top: 0, width: '1px', height: '100%' }
       : { top: `${g.at * scale}px`, left: 0, height: '1px', width: '100%' } }));
   }
 }
-function refresh(list, guides) {
+function refresh(list, snaps) {
   for (const i of list) sheet.querySelector(`[data-id="${i.id}"]`)?.replaceWith(drawItem(i, scale, 'preview'));
-  drawOverlay(guides);
+  drawOverlay(snaps);
 }
 const point = (e) => { const r = sheet.getBoundingClientRect(); return { x: (e.clientX - r.left) / scale, y: (e.clientY - r.top) / scale }; };
 const turned = (x, y, deg) => { const a = deg * Math.PI / 180; return { x: x * Math.cos(a) - y * Math.sin(a), y: x * Math.sin(a) + y * Math.cos(a) }; };
@@ -415,8 +448,9 @@ function union(list) {
   const all = list.map(bounds);
   return { x: Math.min(...all.map((b) => b.x)), y: Math.min(...all.map((b) => b.y)), r: Math.max(...all.map((b) => b.r)), b: Math.max(...all.map((b) => b.b)) };
 }
-function snapLines(except) {
+function snapLines(except, own = true) {
   const { w, h } = sheetSize(), x = [0, 5, w / 4, w / 2 - 5, w / 2, w / 2 + 5, w * 3 / 4, w - 5, w], y = [0, 5, h / 2, h - 5, h];
+  if (own) { x.push(...guides().x); y.push(...guides().y); }
   for (const i of items()) {
     if (except.has(i.id)) continue;
     const b = bounds(i);
@@ -567,7 +601,7 @@ function area(k, side) {
   return side === 'both' ? { x: 0, y: 0, w, h } : { x: side === 'left' ? 0 : w / 2, y: 0, w: w / 2, h };
 }
 function cells(layout, space) {
-  const margin = layout.bleed ? 0 : 12, gap = layout.bleed ? 0 : 4;
+  const margin = layout.bleed ? 0 : MARGIN, gap = layout.bleed ? 0 : GAP;
   const fit = ([x, y, w, h]) => ({
     x: round(space.x + margin + x * (space.w - 2 * margin) + (x > 0 ? gap / 2 : 0)),
     y: round(space.y + margin + y * (space.h - 2 * margin) + (y > 0 ? gap / 2 : 0)),
@@ -577,12 +611,11 @@ function cells(layout, space) {
 }
 $('layout').append(el('option', { value: '', textContent: 'Choose…' }), ...Object.keys(LAYOUTS).map((n) => el('option', { value: n, textContent: n })));
 $('layout').onchange = () => {
-  const layout = LAYOUTS[$('layout').value], side = $('side').value;
+  const layout = LAYOUTS[$('layout').value], space = layout && chosenSpace();
   $('layout').value = '';
-  if (!layout) return;
-  if (side === 'both' ? !(hasSide(key, 'left') && hasSide(key, 'right')) : !hasSide(key, side)) return toast('That side is the inside of the cover and is not printed');
-  const space = area(key, side), { photos, text } = cells(layout, space);
-  const here = items().filter((i) => i.type === 'photo' && i.x + i.w / 2 >= space.x && i.x + i.w / 2 < space.x + space.w);
+  if (!space) return;
+  const { photos, text } = cells(layout, space);
+  const here = items().filter((i) => i.type === 'photo' && within(i, space));
   if (here.filter((i) => i.asset).length > photos.length) return toast('There are more photos here than this layout holds. Remove some first.');
   here.sort((a, b) => !a.asset - !b.asset);
   here.splice(photos.length).forEach((i) => items().splice(items().indexOf(i), 1));
@@ -591,30 +624,182 @@ $('layout').onchange = () => {
   selected.clear(); cropping = null;
   commit();
 };
+const roomIn = (space) => ({ x: space.x + MARGIN, y: space.y + MARGIN, w: space.w - 2 * MARGIN, h: space.h - 2 * MARGIN });
+const within = (i, space) => i.x + i.w / 2 >= space.x && i.x + i.w / 2 < space.x + space.w;
+const shape = (asset) => { const p = info(asset); return { id: asset, ratio: aspect(asset), w: p?.w, h: p?.h, time: Date.parse(p?.taken) || 0, taken: p?.taken || '' }; };
+const moved = (box, room) => ({ x: round(room.x + box.x), y: round(room.y + box.y), w: round(box.w), h: round(box.h) });
+/* The space the toolbar points at, or nothing if that is not printed. */
+function chosenSpace() {
+  const side = $('side').value;
+  if (side === 'both' ? hasSide(key, 'left') && hasSide(key, 'right') : hasSide(key, side)) return area(key, side);
+  toast('That side is the inside of the cover and is not printed');
+}
+let tried = { what: '', n: 0 };
+$('suggest').onclick = () => {
+  const space = chosenSpace();
+  if (!space) return;
+  const here = items().filter((i) => i.type === 'photo' && within(i, space) && !artwork(i.asset)), full = here.filter((i) => i.asset);
+  if (!full.length) return toast('Put some photos on this page first');
+  if (full.length > 12) return toast('This works for up to 12 photos');
+  const order = full.map((i) => ({ i, ...shape(i.asset) })).sort((a, b) => a.taken.localeCompare(b.taken) || (a.i.id < b.i.id ? -1 : 1));
+  const room = roomIn(space), all = arrangements(order, room.w, room.h);
+  if (!all.length) return toast('These photos do not fit on this page');
+  const good = all.filter((a) => a.price < all[0].price + 0.5).slice(0, 12);
+  const what = [project.id, key, $('side').value, ...order.map((o) => o.i.id)].join();
+  tried = { what, n: tried.what === what ? (tried.n + 1) % good.length : 0 };
+  good[tried.n].boxes.forEach((box, n) => Object.assign(order[n].i, moved(box, room), { r: 0 }));
+  spread().items = items().filter((i) => i.asset || !here.includes(i));
+  selected.clear(); cropping = null;
+  commit();
+  toast(good.length > 1 ? `Layout ${tried.n + 1} of ${good.length}. Click again for the next one.` : 'This is the only good layout for these photos');
+};
 $('autofill').onclick = () => {
   const used = usage(), queue = project.photos.filter((p) => !used.get(p.id)).sort((a, b) => a.taken.localeCompare(b.taken));
   const pages = [];
   for (let k = 0; k <= Number(lastKey()); k += 2) for (const side of ['left', 'right']) {
     const space = area(String(k), side), { items: list } = project.spreads[k];
-    if (hasSide(String(k), side) && !list.some((i) => { const b = bounds(i); return b.x < space.x + space.w - 0.5 && b.r > space.x + 0.5; })) pages.push([String(k), space]);
+    if (hasSide(String(k), side) && !list.some((i) => { const b = bounds(i); return b.x < space.x + space.w - 0.5 && b.r > space.x + 0.5; })) pages.push([String(k), roomIn(space)]);
   }
   if (!queue.length || !pages.length) return toast(queue.length ? 'There are no empty pages left' : 'Add photos from Noodle first; every photo here is already used');
-  const byCount = { 1: '1 photo', 2: '2 stacked', 3: '3: one large on top', 4: '4 grid', 6: '6 grid', 9: '9 grid' };
-  const total = queue.length;
-  pages.forEach(([k, space], n) => {
-    const want = Math.ceil(queue.length / (pages.length - n));
-    const count = [1, 2, 3, 4, 6, 9].find((c) => c >= want) || 9;
-    const taken = queue.splice(0, count);
-    if (!taken.length) return;
-    const size = Object.keys(byCount).map(Number).filter((c) => c <= taken.length).pop();
-    queue.unshift(...taken.splice(size));
-    cells(LAYOUTS[byCount[size]], space).photos.forEach((box, m) => project.spreads[k].items.push(makePhoto(taken[m].id, box)));
+  const plan = divide(queue.map((p) => shape(p.id)), pages.length, pages[0][1].w, pages[0][1].h);
+  plan.forEach((list, n) => {
+    const [k, room] = pages[n];
+    for (const { photo, box } of list) project.spreads[k].items.push(makePhoto(photo.id, moved(box, room)));
   });
   commit();
-  toast(queue.length ? `Placed ${total - queue.length} photos; ${queue.length} did not fit` : `Placed ${total} photos. Change anything you like, or undo.`);
+  const placed = plan.flat().length, left = queue.length - placed;
+  toast(left ? `Placed ${placed} photos; ${left} did not fit` : `Placed ${placed} photos. Change anything you like, or undo.`);
 };
 
+/* ---------- Saved layouts ---------- */
+const showLayouts = guarded(async () => {
+  const list = await api('layouts');
+  $('saved').replaceChildren(...list.map((l) => {
+    const s = 64 / Math.max(l.w, l.h);
+    return el('div', { className: 'project' },
+      el('div', { className: 'mini', style: { width: `${l.w * s}px`, height: `${l.h * s}px` } }, ...l.items.map((i) => el('i', { className: i.type, style: {
+        left: `${i.x * s}px`, top: `${i.y * s}px`, width: `${i.w * s}px`, height: `${i.h * s}px`, transform: `rotate(${i.r}deg)`, ...(i.type === 'shape' && { background: i.color }) } }))),
+      el('div', {}, el('strong', { textContent: l.name }), el('small', { textContent: ((n) => `${n} photo${n === 1 ? '' : 's'}`)(l.items.filter((i) => i.type === 'photo').length) })),
+      button('Use', () => applyLayout(l)),
+      button('Delete', guarded(async () => {
+        if (!confirm(`Delete the layout “${l.name}”? Pages that use it stay as they are.`)) return;
+        await api(`layouts/${l.id}`, { method: 'DELETE' });
+        showLayouts();
+      })));
+  }));
+  if (!list.length) $('saved').append(el('p', { textContent: 'None yet.' }));
+  if (!$('layouts').open) $('layouts').showModal();
+});
+$('my-layouts').onclick = showLayouts;
+$('layouts-close').onclick = () => $('layouts').close();
+$('keep-layout').onsubmit = guarded(async (e) => {
+  e.preventDefault();
+  const space = chosenSpace();
+  if (!space) return;
+  const list = items().filter((i) => within(i, space)).map(({ asset, adjust, style, ...i }) => ({
+    ...i, x: round(i.x - space.x), y: round(i.y - space.y), ...(i.type === 'photo' && { fx: 0.5, fy: 0.5, zoom: 1 }), ...(i.type === 'text' && { text: 'Your text' }) }));
+  if (!list.length) return toast('This page is empty');
+  await api('layouts', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: $('layout-name').value.trim(), w: space.w, h: space.h, items: list }) });
+  $('layout-name').value = '';
+  showLayouts();
+});
+/* The photos and texts on the page move into the layout; its own frames fill what is left. */
+function applyLayout(layout) {
+  const space = chosenSpace();
+  if (!space) return;
+  const here = items().filter((i) => within(i, space)), sx = space.w / layout.w, sy = space.h / layout.h;
+  const photos = here.filter((i) => i.type === 'photo' && i.asset), texts = here.filter((i) => i.type === 'text');
+  const frames = layout.items.filter((i) => i.type === 'photo').length;
+  if (photos.length > frames) return toast('There are more photos here than this layout holds. Remove some first.');
+  const made = layout.items.map((i) => {
+    const box = { ...i, x: round(space.x + i.x * sx), y: round(space.y + i.y * sy), w: round(i.w * sx), h: round(i.h * sy) };
+    const old = i.type === 'photo' ? photos.shift() : i.type === 'text' ? texts.shift() : null;
+    if (i.type === 'text') box.size = clamp(Math.round(i.size * Math.min(sx, sy)), 4, 400);
+    if (!old) return { ...box, id: uid() };
+    return { ...box, id: old.id, ...(i.type === 'photo' ? { asset: old.asset, adjust: old.adjust, fx: old.fx, fy: old.fy, zoom: old.zoom } : { text: old.text }) };
+  });
+  const gone = new Set(here.filter((i) => (i.type === 'photo' && !i.asset) || made.some((m) => m.id === i.id)));
+  spread().items = [...items().filter((i) => !gone.has(i)), ...made];
+  selected.clear(); cropping = null;
+  $('layouts').close();
+  commit();
+}
+
+/* ---------- All pages ---------- */
+const order = () => ['cover', ...Object.keys(project.spreads).filter((k) => k !== 'cover').sort((a, b) => a - b)];
+const movable = (k) => k !== 'cover' && hasSide(k, 'left') && hasSide(k, 'right');
+/* Take a spread out and put it in the place of another; those in between shift along. */
+function reorder(from, to) {
+  const keys = order().filter(movable), list = keys.map((k) => project.spreads[k]);
+  list.splice(keys.indexOf(to), 0, ...list.splice(keys.indexOf(from), 1));
+  keys.forEach((k, n) => { project.spreads[k] = list[n]; });
+  key = to; selected.clear(); cropping = null;
+  commit();
+  drawOverview();
+}
+let carried = null;
+function drawOverview() {
+  const grid = $('overview-pages'), at = grid.scrollTop;
+  grid.replaceChildren(...order().map((k) => {
+    const node = el('button', { className: k === key ? 'on' : '', draggable: movable(k), onclick: () => { $('overview').close(); show(k); } },
+      drawSheet(k, 150 / sheetSize(k).h, 'thumbnail'), label(k));
+    if (movable(k)) {
+      const over = (on) => node.classList.toggle('over', on && carried && carried !== k);
+      node.ondragstart = (e) => { carried = k; e.dataTransfer.setData('text/plain', ''); e.dataTransfer.effectAllowed = 'move'; };
+      node.ondragend = () => { carried = null; };
+      node.ondragover = (e) => { if (carried) { e.preventDefault(); over(true); } };
+      node.ondragleave = () => over(false);
+      node.ondrop = (e) => { e.preventDefault(); if (carried && carried !== k) reorder(carried, k); };
+    }
+    return node;
+  }));
+  grid.scrollTop = at;
+}
+$('all-pages').onclick = () => { $('overview').showModal(); drawOverview(); $('overview-pages').querySelector('.on')?.scrollIntoView({ block: 'nearest' }); };
+$('overview-close').onclick = () => $('overview').close();
+
 /* ---------- Side panel ---------- */
+const STYLED = ['font', 'size', 'color', 'bold', 'italic', 'align'];
+const STYLES = [
+  { id: 'title', name: 'Title', font: 'Georgia', size: 32, color: '#202124', bold: true, italic: false, align: 'center' },
+  { id: 'text', name: 'Text', font: 'Arial', size: 12, color: '#202124', bold: false, italic: false, align: 'left' },
+  { id: 'caption', name: 'Caption', font: 'Arial', size: 10, color: '#5f6368', bold: false, italic: true, align: 'center' },
+];
+const styleOf = (i) => project.styles.find((s) => s.id === i.style);
+const lookOf = (from) => Object.fromEntries(STYLED.map((n) => [n, from[n]]));
+function stylePanel(texts) {
+  const first = texts[0], style = texts.every((i) => i.style === first.style) ? styleOf(first) : null;
+  const select = el('select', { onchange: () => {
+    const to = project.styles.find((s) => s.id === select.value);
+    for (const i of texts) { i.style = to?.id ?? null; if (to) Object.assign(i, lookOf(to)); }
+    commit();
+  } }, el('option', { value: '', textContent: 'None' }), ...project.styles.map((s) => el('option', { value: s.id, textContent: s.name })));
+  select.value = style?.id || '';
+  const parts = [el('label', {}, 'Text style', select)], acts = [];
+  const all = () => Object.values(project.spreads).flatMap((s) => s.items).filter((i) => i.type === 'text' && i.style === style.id);
+  if (style && STYLED.some((n) => first[n] !== style[n])) acts.push(button(`Update “${style.name}”`, () => {
+    Object.assign(style, lookOf(first));
+    const list = all();
+    for (const i of list) Object.assign(i, lookOf(style));
+    commit();
+    toast(`Changed ${list.length} text${list.length === 1 ? '' : 's'}`);
+  }, 'Give every text with this style the look of this one'));
+  acts.push(button('New style', () => {
+    const name = prompt('Name of the new text style')?.trim().slice(0, 60);
+    if (!name) return;
+    if (project.styles.length >= 50) return toast('There is room for 50 text styles');
+    const made = { id: uid(), name, ...lookOf(first) };
+    project.styles.push(made);
+    for (const i of texts) Object.assign(i, lookOf(made), { style: made.id });
+    commit();
+  }, 'Save the look of this text to use it again'));
+  if (style) acts.push(button('Delete style', () => {
+    for (const i of all()) i.style = null;
+    project.styles.splice(project.styles.indexOf(style), 1);
+    commit();
+  }, 'The texts keep their look'));
+  return [...parts, row(...acts)];
+}
 const FONTS = ['Arial', 'Calibri', 'Cambria', 'Comic Sans MS', 'Courier New', 'Georgia', 'Tahoma', 'Times New Roman', 'Trebuchet MS', 'Verdana'];
 document.body.append(el('datalist', { id: 'fonts' }, ...FONTS.map((f) => el('option', { value: f }))));
 function field(label, type, value, set, { list, ...extra } = {}) {
@@ -698,7 +883,8 @@ function drawPanel() {
       row(...['top', 'middle', 'bottom'].map((a) => button(a, () => align(a)))));
     if (list.length > 2) parts.push(row(button('Space across', () => distribute('x', 'r', 'x')), button('Space down', () => distribute('y', 'b', 'y'))));
   }
-  const photos = list.filter((i) => i.type === 'photo' && i.asset);
+  const photos = list.filter((i) => i.type === 'photo' && i.asset), texts = list.filter((i) => i.type === 'text');
+  if (list.length > 1 && texts.length) parts.push(...stylePanel(texts));
   if (list.length > 1 && photos.length) parts.push(adjustPanel(`Adjust ${photos.length} photo${photos.length > 1 ? 's' : ''}`, photos));
   parts.push(el('h3', { textContent: 'Order' }),
     row(button('To front', () => restack('front')), button('Forward', () => restack('up'))),
@@ -742,7 +928,7 @@ function itemPanel(i) {
   const parts = [];
   if (i.type === 'text') {
     const area = el('textarea', { value: i.text, maxLength: 20000, ariaLabel: 'Text', oninput: () => { i.text = area.value; refresh([i]); }, onchange: commit });
-    parts.push(el('h3', { textContent: 'Text' }), area,
+    parts.push(el('h3', { textContent: 'Text' }), area, ...stylePanel([i]),
       field('Font', 'text', i.font, (v) => { if (/^[\p{L}\p{N}_ .-]{1,60}$/u.test(v)) i.font = v; else toast('That font name cannot be used'); }, { list: 'fonts' }),
       box(field('Size (pt)', 'number', i.size, (v) => { i.size = Math.round(v); }, { min: 4, max: 400 }),
         field('Colour', 'color', i.color, (v) => { i.color = v; }),
@@ -820,11 +1006,12 @@ function pagePanel() {
     a.disabled = !full(before); b.disabled = !full(after);
     parts.push(row(a, b));
   }
+  if (guides().x.length + guides().y.length) parts.push(button('Remove all guides', () => { guides().x = []; guides().y = []; commit(); }));
   const wipe = button('Clear these pages', () => { spread().items = []; commit(); });
   wipe.disabled = !items().length;
   parts.push(wipe);
   if (key === 'cover') parts.push(el('p', { textContent: 'Back is at the left, front at the right, with the spine on the dashed line. Edit the spine text in Fotowelt.' }));
-  parts.push(el('p', { textContent: 'Keep text and faces inside the dotted line. The page is cut (or the cover folded) on the red line; photos on it run on past it, so that no white edge is left. Drag over empty space to select several items. Hold Alt to ignore snapping.' }));
+  parts.push(el('p', { textContent: 'Keep text and faces inside the dotted line. The page is cut (or the cover folded) on the red line; photos on it run on past it, so that no white edge is left. Drag over empty space to select several items. Hold Alt to ignore snapping. Drag a guide out of a ruler to line things up; guides are the same on all pages and are not printed.' }));
   return parts;
 }
 
@@ -869,15 +1056,15 @@ function label(k) {
   const n = Number(k);
   return [n, n + 1].filter((p) => p >= 1 && p <= project.book.pages).join('–');
 }
+function show(k) { key = k; selected.clear(); cropping = null; $('side').value = hasSide(k, 'left') ? 'left' : 'right'; drawAll(); }
 const stripCache = new Map();
 function drawStrip() {
-  const order = ['cover', ...Object.keys(project.spreads).filter((k) => k !== 'cover').sort((a, b) => a - b)];
-  const nodes = order.map((k) => {
+  const nodes = order().map((k) => {
     const spread = project.spreads[k], uses = [...spread.items, ...Object.values(spread.background.images)];
     const now = JSON.stringify([project.id, spread, k, project.adjust, uses.map((i) => versions.get(i.asset))]);
     let node = stripCache.get(k);
     if (node?.now !== now) {
-      node = el('button', { onclick: () => { key = k; selected.clear(); cropping = null; $('side').value = hasSide(k, 'left') ? 'left' : 'right'; drawAll(); } },
+      node = el('button', { onclick: () => show(k) },
         drawSheet(k, 62 / sheetSize(k).h, 'thumbnail'), label(k));
       node.now = now;
       stripCache.set(k, node);
@@ -1089,7 +1276,7 @@ function overflows(i) {
 function problems() {
   const found = [], blank = [], credits = new Map();
   const title = (k) => (k === 'cover' ? 'Cover' : `Page${label(k).includes('–') ? 's' : ''} ${label(k)}`);
-  for (const k of ['cover', ...Object.keys(project.spreads).filter((n) => n !== 'cover').sort((a, b) => a - b)]) {
+  for (const k of order()) {
     const { items: list, background } = project.spreads[k], size = sheetSize(k);
     const add = (text, item) => found.push({ text: `${title(k)}: ${text}`, page: k, item });
     const picture = (i, name, item) => {

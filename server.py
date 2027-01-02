@@ -90,6 +90,7 @@ class Item(BaseModel):
     valign: Literal['top', 'middle', 'bottom'] = 'top'
     bold: bool = False
     italic: bool = False
+    style: str | None = Field(None, max_length=40)  # the id of a TextStyle
 
 
 class Backdrop(BaseModel):
@@ -120,6 +121,38 @@ class Photo(BaseModel):
     taken: str = Field('', max_length=40)
 
 
+class TextStyle(BaseModel):
+    """A look that texts share. The texts hold the values too, so an export can ignore it."""
+    id: str = Field(min_length=1, max_length=40)
+    name: str = Field(min_length=1, max_length=60)
+    font: str = Field('Arial', pattern=r'^[\w .-]{1,60}$')
+    size: Annotated[int, Field(ge=4, le=400)] = 14
+    color: Color = '#000000'
+    bold: bool = False
+    italic: bool = False
+    align: Literal['left', 'center', 'right'] = 'left'
+
+
+class Lines(BaseModel):
+    x: list[Place] = Field([], max_length=50)
+    y: list[Place] = Field([], max_length=50)
+
+
+class Guides(BaseModel):
+    """Lines to align to, in mm. They are the same on all pages and are not printed."""
+    pages: Lines = Lines()
+    cover: Lines = Lines()
+
+
+class Layout(BaseModel):
+    """A saved arrangement of frames, texts and colour blocks, for a space of w by h mm."""
+    id: uuid.UUID = Field(default_factory=uuid.uuid4)
+    name: str = Field(min_length=1, max_length=60)
+    w: Size
+    h: Size
+    items: list[Item] = Field(min_length=1, max_length=100)
+
+
 class Art(BaseModel):
     """The facts artwork.keep stores beside an image, checked when a backup is restored."""
     id: uuid.UUID
@@ -141,6 +174,8 @@ class Design(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     photos: list[Photo] = Field([], max_length=10000)
     adjust: Adjust | None = None  # for every photo in the book
+    guides: Guides | None = None
+    styles: list[TextStyle] | None = Field(None, max_length=50)
     spreads: dict[Annotated[str, Field(pattern=r'^(cover|\d{1,3})$')], Spread]
 
 
@@ -396,7 +431,8 @@ async def change_product(project: uuid.UUID, request: Request, check: bool = Fal
         if (folder / 'art').exists():
             await asyncio.to_thread(shutil.copytree, folder / 'art', target / 'art')
         store(target, {**data, 'id': made, 'name': f'{data["name"][:180]} (new product)',
-                       'rev': 1, 'saved': time.time(), 'book': book, 'spreads': spreads})
+                       'rev': 1, 'saved': time.time(), 'book': book, 'spreads': spreads,
+                       **resize.helpers(data, data['book'], book)})
     except BaseException:
         shutil.rmtree(target, ignore_errors=True)
         raise
@@ -458,8 +494,33 @@ async def go_back(project: uuid.UUID, at: int):
         raise HTTPException(404, 'That version is no longer there')
     old = safekeeping.read(path)
     safekeeping.remember(folder, data, always=True)
-    store(folder, {**data, **{k: old.get(k) for k in ('name', 'photos', 'adjust', 'spreads')},
+    store(folder, {**data, **{k: old.get(k) for k in safekeeping.DESIGN},
                    'rev': data['rev'] + 1, 'by': '', 'saved': time.time()})
+    return {}
+
+
+@app.get('/api/layouts')
+def layouts():
+    path = DATA / 'layouts.json'
+    return safekeeping.read(path) if path.exists() else []
+
+
+@app.post('/api/layouts')
+async def add_layout(layout: Layout):
+    # No await, so that two saves cannot interleave.
+    found = layouts()
+    if len(found) >= 200:
+        raise HTTPException(409, 'There are 200 saved layouts. Delete one first.')
+    for item in layout.items:  # only the arrangement is kept, not the photos
+        item.asset = item.adjust = item.style = None
+    DATA.mkdir(exist_ok=True)
+    safekeeping.write(DATA / 'layouts.json', [*found, layout.model_dump(mode='json')])
+    return {}
+
+
+@app.delete('/api/layouts/{layout}')
+async def delete_layout(layout: uuid.UUID):
+    safekeeping.write(DATA / 'layouts.json', [i for i in layouts() if i['id'] != str(layout)])
     return {}
 
 
@@ -508,7 +569,14 @@ def adopt(folder):
 
 def bring_back(source, target):
     folders = safekeeping.unpack(source, target)
+    saved = target / 'layouts.json'
+    extra = [Layout(**i) for i in safekeeping.read(saved)] if saved.exists() else []
     names = [adopt(folder) for folder in folders]  # all of them are good before any is added
+    if extra:
+        have = layouts()
+        known = {i['id'] for i in have}
+        safekeeping.write(DATA / 'layouts.json', have + [
+            i.model_dump(mode='json') for i in extra if str(i.id) not in known])
     (DATA / 'projects').mkdir(exist_ok=True)
     for folder, name in zip(folders, names):
         folder.rename(DATA / 'projects' / name)

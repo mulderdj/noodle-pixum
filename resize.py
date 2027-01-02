@@ -1,0 +1,63 @@
+"""Fit a finished design to another book: other page size, page count or cover."""
+import copy
+from math import cos, hypot, radians, sin
+
+
+def _fit_item(item, sx, sy, page_width, page_height, is_art):
+    """Scale one item in place; `page_width` and `page_height` are the old ones."""
+    both = min(sx, sy)
+    across, down = item['x'] + item['w'] / 2, item['y'] + item['h'] / 2
+    spans = item['w'] >= .95 * page_width or item['h'] >= .95 * page_height
+    if is_art and not spans:
+        wider = taller = both  # clipart keeps its shape; a photo is cropped to its new frame
+    else:
+        turn = radians(item['r'])
+        wider = hypot(cos(turn) * sx, sin(turn) * sy)
+        taller = hypot(sin(turn) * sx, cos(turn) * sy)
+    item['w'], item['h'] = max(1, item['w'] * wider), max(1, item['h'] * taller)
+    item['x'], item['y'] = across * sx - item['w'] / 2, down * sy - item['h'] / 2
+    for name in ('x', 'y', 'w', 'h'):
+        item[name] = round(item[name], 2)
+    if item['type'] == 'text':
+        item['size'] = min(400, max(4, round(item['size'] * both)))
+    else:
+        item['borderWidth'] = round(min(50, item['borderWidth'] * both), 2)
+        item['radius'] = round(min(500, item['radius'] * both), 2)
+
+
+def fit(spreads, old, new, artwork=()):
+    """Return (spreads for the new book, pages with content that it has no room for).
+
+    `old` and `new` are the books' sizes as stored with an album.
+    """
+    result, lost = {}, []
+    for key in ['cover', *map(str, range(0, new['pages'] + 1, 2))]:
+        result[key] = copy.deepcopy(spreads.get(key)) or {
+            'background': {'left': None, 'right': None, 'images': {}}, 'items': []}
+        result[key]['background'].setdefault('images', {})
+    for page in range(new['pages'] + 1, old['pages'] + 1):
+        side, key = 'right' if page % 2 else 'left', str(page - page % 2)
+        ground = spreads[key]['background']
+        images = ground.get('images', {})
+
+        def on_page(item):
+            return (item['x'] + item['w'] / 2 >= old['width']) == (side == 'right')
+        if ground.get(side) or side in images or 'both' in images \
+                or any(on_page(i) for i in spreads[key]['items']):
+            lost.append(page)
+        if key in result:  # only the right half of the last spread goes
+            kept = result[key]
+            kept['items'] = [i for i in kept['items'] if not on_page(i)]
+            kept['background'][side] = None
+            kept['background']['images'].pop(side, None)
+            if 'both' in kept['background']['images']:
+                kept['background']['images']['left'] = kept['background']['images'].pop('both')
+    for key, spread in result.items():
+        name = ('coverWidth', 'coverHeight') if key == 'cover' else ('width', 'height')
+        sx, sy = (new[n] / old[n] for n in name)
+        if (sx, sy) == (1, 1):
+            continue
+        width = old['coverWidth'] / 2 if key == 'cover' else old['width']
+        for item in spread['items']:
+            _fit_item(item, sx, sy, width, old[name[1]], item.get('asset') in artwork)
+    return result, lost

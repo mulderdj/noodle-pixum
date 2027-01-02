@@ -23,6 +23,7 @@ from lxml import etree
 from pydantic import BaseModel, Field
 
 import artwork
+import resize
 from exporter import build, printable
 from mcfx_writer import Album
 
@@ -249,6 +250,26 @@ def projects():
             for p in found]
 
 
+async def receive(request, path):
+    """Store an uploaded empty book; return its sizes."""
+    size = 0
+    with open(path, 'wb') as out:
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > MAX_TEMPLATE:
+                raise HTTPException(413, 'That template is too large')
+            out.write(chunk)
+    try:
+        album = Album(path)
+        (width, height), (cover_w, cover_h) = album.page_size(1), album.page_size('cover')
+        return {'pages': album.page_count, 'width': width, 'height': height,
+                'coverWidth': cover_w, 'coverHeight': cover_h}
+    except (ValueError, sqlite3.Error, etree.XMLSyntaxError, StopIteration,
+            AttributeError, TypeError) as error:
+        raise HTTPException(
+            400, 'That is not a photo book saved as .mcfx by Pixum Fotowelt') from error
+
+
 @app.post('/api/projects')
 async def create(request: Request, name: Annotated[str, Field(min_length=1, max_length=200)]):
     """The request body is the template .mcfx saved by Fotowelt."""
@@ -256,27 +277,12 @@ async def create(request: Request, name: Annotated[str, Field(min_length=1, max_
     folder = DATA / 'projects' / project
     folder.mkdir(parents=True)
     try:
-        size = 0
-        with open(folder / 'template.mcfx', 'wb') as out:
-            async for chunk in request.stream():
-                size += len(chunk)
-                if size > MAX_TEMPLATE:
-                    raise HTTPException(413, 'That template is too large')
-                out.write(chunk)
-        try:
-            album = Album(folder / 'template.mcfx')
-            pages = album.page_count
-            (width, height), (cover_w, cover_h) = album.page_size(1), album.page_size('cover')
-        except (ValueError, sqlite3.Error, etree.XMLSyntaxError, StopIteration,
-                AttributeError, TypeError) as error:
-            raise HTTPException(
-                400, 'That is not a photo book saved as .mcfx by Pixum Fotowelt') from error
+        book = await receive(request, folder / 'template.mcfx')
         data = {'id': project, 'name': name, 'rev': 1, 'saved': time.time(), 'photos': [],
-                'book': {'pages': pages, 'width': width, 'height': height,
-                         'coverWidth': cover_w, 'coverHeight': cover_h},
+                'book': book,
                 'spreads': {key: {'background': {'left': None, 'right': None, 'images': {}},
                                   'items': []}
-                            for key in ['cover', *map(str, range(0, pages + 1, 2))]}}
+                            for key in ['cover', *map(str, range(0, book['pages'] + 1, 2))]}}
         store(folder, data)
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)
@@ -305,6 +311,40 @@ async def save(project: uuid.UUID, design: Design):
     data.update(design.model_dump(mode='json'), rev=data['rev'] + 1, saved=time.time())
     store(folder, data)
     return {'rev': data['rev']}
+
+
+@app.post('/api/projects/{project}/product')
+async def change_product(project: uuid.UUID, request: Request, check: bool = False,
+                         drop: bool = False):
+    """Copy an album into another empty book (the request body), fitted to its pages.
+
+    `check` only reports what would happen; `drop` allows losing pages that do not fit.
+    """
+    folder = folder_of(project)
+    made = str(uuid.uuid4())
+    target = DATA / 'projects' / made
+    target.mkdir()
+    try:
+        book = await receive(request, target / 'template.mcfx')
+        data = load(folder)
+        art = {r['id'] for r in artwork.listing(folder / 'art')}
+        spreads, lost = resize.fit(data['spreads'], data['book'], book, art)
+        if check:
+            report = {'old': {'product': product_of(folder), 'book': data['book']},
+                      'new': {'product': Album(target / 'template.mcfx').product, 'book': book},
+                      'lost': lost}
+            shutil.rmtree(target)
+            return report
+        if lost and not drop:
+            raise HTTPException(409, 'Some pages with content do not fit in the new book')
+        if (folder / 'art').exists():
+            await asyncio.to_thread(shutil.copytree, folder / 'art', target / 'art')
+        store(target, {**data, 'id': made, 'name': f'{data["name"][:180]} (new product)',
+                       'rev': 1, 'saved': time.time(), 'book': book, 'spreads': spreads})
+    except BaseException:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
+    return {'id': made}
 
 
 @app.delete('/api/projects/{project}')

@@ -57,3 +57,10 @@ export function textZones({ x, y, r, b }, size, [lo, hi], safe) {
   else if (x < hi + edge && r > lo - edge) found.push('near');
   return found;
 }
+/* Where a toolbar goes: above what is selected, clear of the handle that turns it, else below, else inside.
+   `box` and `view`, the part in sight, are { x, y, r, b }; `bar` is { w, h }. All in pixels. */
+export function placeBar(box, bar, view) {
+  const low = view.y + 4, high = view.b - 4 - bar.h, fits = (y) => y >= low && y <= high;
+  const y = [box.y - 40 - bar.h, box.b + 12].find(fits) ?? Math.max(low, Math.min(high, box.y + 12));
+  return { x: Math.max(view.x + 4, Math.min(view.r - 4 - bar.w, (box.x + box.r - bar.w) / 2)), y };
+}

@@ -30,16 +30,16 @@
 
 <div id="editor" hidden>
   <header>
-    <button id="back">Albums</button>
+    <button id="back" data-icon="back">Albums</button>
     <input id="title" aria-label="Album name" maxlength="200">
     <button id="product" title="Change product" hidden></button>
     <span id="status" role="status"></span>
-    <button id="undo" title="Ctrl+Z">Undo</button>
-    <button id="redo" title="Ctrl+Shift+Z">Redo</button>
-    <button id="autofill">Fill empty pages</button>
-    <button id="share">Share</button>
+    <span class="pair"><button id="undo" class="tool" data-icon="undo" aria-label="Undo" title="Undo (Ctrl+Z)"></button>
+    <button id="redo" class="tool" data-icon="redo" aria-label="Redo" title="Redo (Ctrl+Shift+Z)"></button></span>
+    <button id="autofill" data-icon="fill">Fill empty pages</button>
+    <button id="share" data-icon="share">Share</button>
     <button id="claude">Claude</button>
-    <button id="export" class="primary">Export</button>
+    <button id="export" data-icon="export" class="primary">Export</button>
   </header>
   <aside id="tray">
     <div class="tabs">
@@ -53,14 +53,13 @@
   </aside>
   <section id="work">
     <div id="tools">
-      <button id="add-text">Text</button>
-      <button id="add-shape">Colour block</button>
-      <button id="add-frame">Empty frame</button>
+      <button id="add-text" data-icon="text">Text</button>
+      <button id="add-shape" data-icon="shape">Colour block</button>
+      <button id="add-frame" data-icon="frame">Empty frame</button>
       <label>Layout for <select id="side"><option value="left">left page</option><option value="right">right page</option><option value="both">both pages</option></select></label>
-      <select id="layout" aria-label="Layout"></select>
-      <button id="suggest" title="Find a layout that fits the photos on this page">Suggest</button>
-      <button id="my-layouts">My layouts</button>
-      <button id="all-pages">All pages</button>
+      <button id="layouts-open" data-icon="layouts" popovertarget="layout-menu">Layouts</button>
+      <button id="suggest" data-icon="suggest" title="Find a layout that fits the photos on this page">Suggest</button>
+      <button id="all-pages" data-icon="pages">All pages</button>
       <label class="check"><input type="checkbox" id="snap" checked> Snap</label>
       <label>Zoom <input type="range" id="zoom" min="0.5" max="3" step="0.1" value="1"></label>
     </div>
@@ -69,6 +68,8 @@
   </section>
   <aside id="panel"></aside>
 </div>
+
+<div id="layout-menu" popover aria-label="Layouts"></div>
 
 <dialog id="picker">
   <header>

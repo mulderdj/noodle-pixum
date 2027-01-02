@@ -61,7 +61,9 @@ To move an album to another product, use **Change product** in the list of album
 
 ### Good to know in the editor
 
-- Double-click a photo, or click **Move in the frame**, to choose which part is shown. Scroll to zoom.
+- Select something to get a small toolbar beside it. Point at an icon to see what it does.
+- Click **Layouts** to arrange the photos on a page; your own are at **My layouts**.
+- Double-click a photo, or click the crop icon beside it, to choose which part is shown. Scroll to zoom.
 - Drag over empty space to select several items. Hold Alt to ignore snapping.
 - Drag a guide out of a ruler to line things up on all pages.
 - Keep text and faces inside the dotted line. The page is cut on the red line.

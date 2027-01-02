@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { combine, curves, matrix } from '../static/adjust.js';
-import { arrangements, chapters, divide, focus, share } from '../static/layouts.js';
+import { LAYOUTS, arrangements, cells, chapters, divide, focus, share } from '../static/layouts.js';
 
 const photos = (...ratios) => ratios.map((ratio) => ({ ratio, w: 4000 * ratio, h: 4000 }));
 const inside = ({ x, y, w, h }, W, H) => x > -0.01 && y > -0.01 && x + w < W + 0.01 && y + h < H + 0.01;
@@ -43,4 +43,12 @@ test('adjustments add up, and no change is null', () => {
   assert.equal(sum.exposure, 100);
   for (const line of matrix(sum)) assert.ok(Math.abs(line.reduce((a, b) => a + b) - 1) < 1e-9);
   for (const curve of curves(sum)) assert.ok(curve.every((v, i) => !i || v >= curve[i - 1]));
+});
+test('ready-made layouts stay on the page and hold the photos they promise', () => {
+  const made = Object.values(LAYOUTS).map((layout) => cells(layout, { x: 0, y: 0, w: 210, h: 297 }));
+  assert.deepEqual(made.map((m) => m.photos.length), [1, 1, 1, 2, 2, 3, 3, 4, 6, 9]);
+  for (const { photos: all, text } of made) {
+    for (const box of [...all, ...(text ? [text] : [])]) assert.ok(inside(box, 210, 297), JSON.stringify(box));
+    for (const [n, a] of all.entries()) for (const b of all.slice(n + 1)) assert.ok(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y);
+  }
 });

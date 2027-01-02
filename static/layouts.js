@@ -2,6 +2,7 @@
    A photo is { ratio, w, h, time }: width / height, pixels if known, milliseconds if known. */
 export const MARGIN = 12, GAP = 4;
 const MOST = 9, HOUR = 3600e3;
+const round = (v) => Math.round(v * 100) / 100;
 const STRETCH = 1.15; // cropped by at most this much if that fills the page; otherwise not at all
 
 /* Every way to divide n photos, in order, into at most 5 groups of at most 5. */
@@ -165,4 +166,30 @@ export function share(counts, pages) {
     got[to]++;
   }
   return got;
+}
+
+/* Each layout is a list of [x, y, w, h] as parts of the area inside the margin. */
+const halves = (n, v) => Array.from({ length: n }, (_, k) => (v ? [0, k / n, 1, 1 / n] : [k / n, 0, 1 / n, 1]));
+const grid = (c, r) => Array.from({ length: c * r }, (_, k) => [(k % c) / c, Math.floor(k / c) / r, 1 / c, 1 / r]);
+export const LAYOUTS = {
+  'Full page': { bleed: true, cells: [[0, 0, 1, 1]] },
+  '1 photo': { cells: [[0, 0, 1, 1]] },
+  '1 photo and caption': { cells: [[0, 0, 1, 0.85]], text: [0, 0.87, 1, 0.13] },
+  '2 stacked': { cells: halves(2, true) },
+  '2 side by side': { cells: halves(2) },
+  '3: one large on top': { cells: [[0, 0, 1, 0.6], [0, 0.6, 0.5, 0.4], [0.5, 0.6, 0.5, 0.4]] },
+  '3: one large at left': { cells: [[0, 0, 0.6, 1], [0.6, 0, 0.4, 0.5], [0.6, 0.5, 0.4, 0.5]] },
+  '4 grid': { cells: grid(2, 2) },
+  '6 grid': { cells: grid(2, 3) },
+  '9 grid': { cells: grid(3, 3) },
+};
+/* Where the photos and the caption of a layout go in a space, in mm. */
+export function cells(layout, space) {
+  const margin = layout.bleed ? 0 : MARGIN, gap = layout.bleed ? 0 : GAP;
+  const fit = ([x, y, w, h]) => ({
+    x: round(space.x + margin + x * (space.w - 2 * margin) + (x > 0 ? gap / 2 : 0)),
+    y: round(space.y + margin + y * (space.h - 2 * margin) + (y > 0 ? gap / 2 : 0)),
+    w: round(w * (space.w - 2 * margin) - (x > 0 ? gap / 2 : 0) - (x + w < 0.999 ? gap / 2 : 0)),
+    h: round(h * (space.h - 2 * margin) - (y > 0 ? gap / 2 : 0) - (y + h < 0.999 ? gap / 2 : 0)) });
+  return { photos: layout.cells.map(fit), text: layout.text && fit(layout.text) };
 }

@@ -237,11 +237,14 @@ dialog::backdrop { background:#0008 }
 #filling h2 { margin:0 0 10px }
 #chapters { max-height:45vh; overflow:auto; padding-left:22px }
 #chapters li { margin-bottom:4px }
-#sharing { width:min(620px,94vw) }
-#sharing h2 { margin:0 0 10px }
-#sharing .actions { margin-top:16px }
-#link-row { display:flex; flex-wrap:wrap; gap:8px }
-#link { flex:1 1 240px }
+#sharing, #assistant { width:min(620px,94vw) }
+#sharing h2, #assistant h2 { margin:0 0 10px }
+#assistant .sent { margin:2px 0 12px 26px; color:var(--soft) }
+#assistant .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center }
+#sharing .actions, #assistant .actions { margin-top:16px }
+#link-row, #key-row { display:flex; flex-wrap:wrap; gap:8px }
+#key-row { margin-bottom:10px }
+#link, #key { flex:1 1 240px }
 #notes { max-height:40vh; overflow:auto }
 #strip button { position:relative }
 #strip b { position:absolute; top:2px; right:2px; min-width:18px; padding:0 5px; border-radius:9px; background:var(--warn); color:var(--surface); font-size:11px; line-height:18px }

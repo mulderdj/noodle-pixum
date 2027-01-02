@@ -5,6 +5,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY *.py ./
 COPY static static
+COPY claude claude
 # For texts in drawings (svg.py); the image has no other fonts.
 RUN ln -s /app/static/fonts/print /usr/local/share/fonts/album-maker && fc-cache -f
 RUN useradd -m -u 1000 app && mkdir /data && chown app /data

@@ -212,6 +212,14 @@ def fitted(data, art=()):
     return {**data, 'book': new, 'spreads': spreads}
 
 
+def plain(data):
+    """The album in the sizes of the book itself, with nothing around the pages."""
+    return {**data, 'print': {
+        'shop': 'own', 'format': 'jpg', 'layout': 'double', 'cover': 'apart', 'inner': False,
+        'bleed': 0, 'coverBleed': 0,
+        **{k: data['book'][k] for k in ('width', 'height', 'coverWidth', 'coverHeight')}}}
+
+
 def inspect(data, art):
     """What the editor cannot see itself: the album in the sizes and the fonts of the shop.
 
@@ -548,3 +556,26 @@ class Sheets:
             self._pdf(f'{output}-cover.pdf', [self._cover()])
             self._check(Path(f'{output}-cover.pdf'), self.rules.get('coverLimit', limit))
             self.files.append('-cover.pdf')
+
+
+class Glance(Sheets):
+    """Draws the first spread of an album that is `plain`, as a JPEG of 1000 pixels wide."""
+
+    def __init__(self, data, folder):
+        super().__init__(data, folder)
+        self.keys = data['spreads']
+
+    def save(self, output):
+        view = next(v for v in (self._cover(), *self._views()) if v.key in self.keys)
+        scale = 1000 / view.width
+        self._prepare(2 * 25.4 * scale)
+        surface = cairo.ImageSurface(cairo.FORMAT_RGB24, 1000, round(view.height * scale))
+        context = cairo.Context(surface)
+        context.set_source_rgb(1, 1, 1)
+        context.paint()
+        context.scale(scale, scale)
+        self._draw(context, view, raster=True)
+        surface.flush()
+        size = surface.get_width(), surface.get_height()
+        Image.frombytes('RGB', size, bytes(surface.get_data()), 'raw', 'BGRX',
+                        surface.get_stride()).save(output, 'JPEG', quality=80)

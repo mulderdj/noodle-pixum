@@ -3,6 +3,7 @@ import asyncio
 import base64
 import errno
 import hashlib
+import io
 import json
 import logging
 import os
@@ -290,7 +291,12 @@ async def guard(request: Request, call_next):
         size = request.headers.get('content-length', '')
         if not size.isdecimal() or int(size) > 20000:
             return Response(status_code=413)
-    if PASSWORD and not shared and not PUBLIC.fullmatch(path):
+    claude = path.startswith('/claude/')  # has a key of its own; see `with_key`
+    if claude and request.method not in ('GET', 'HEAD'):
+        size = request.headers.get('content-length', '')
+        if not size.isdecimal() or int(size) > 5e6:
+            return Response(status_code=413)
+    if PASSWORD and not shared and not claude and not PUBLIC.fullmatch(path):
         visitor, login = request.client and request.client.host, request.headers.get('authorization')
         if login and too_many('login', visitor):
             return Response('Too many wrong passwords. Try again in a minute', 429,
@@ -314,7 +320,7 @@ async def guard(request: Request, call_next):
     if shared:
         response.headers['Referrer-Policy'] = 'no-referrer'  # the address is the key
         response.headers['X-Robots-Tag'] = 'noindex'
-    if (shared or path.startswith('/api')) and 'cache-control' not in response.headers:
+    if (shared or claude or path.startswith('/api')) and 'cache-control' not in response.headers:
         response.headers['Cache-Control'] = 'no-store'
     return response
 
@@ -565,22 +571,31 @@ async def save(project: uuid.UUID, design: Design):
 @app.post('/api/projects/{project}/copy')
 async def copy(project: uuid.UUID, design: Design):
     """Keep a design that could not be saved, because another window changed the album."""
-    folder, made = folder_of(project), str(uuid.uuid4())
-    data, target = load(folder), DATA / 'projects' / made
+    folder = folder_of(project)
+    data = load(folder)
     if set(design.spreads) != set(data['spreads']):
         raise HTTPException(400, 'The pages do not match this book')
+    return {'id': await duplicate(folder, {**data, **design.model_dump(mode='json'),
+                                           'name': f'{design.name[:190]} (copy)'})}
+
+
+async def duplicate(folder, data, allowed=None):
+    """Store `data` as a new album with the book and the artwork of this one; return its id."""
+    made = str(uuid.uuid4())
+    target = DATA / 'projects' / made
     target.mkdir()
     try:
         await asyncio.to_thread(shutil.copyfile, folder / 'template.mcfx',
                                 target / 'template.mcfx')
         if (folder / 'art').exists():
             await asyncio.to_thread(shutil.copytree, folder / 'art', target / 'art')
-        store(target, {**data, **design.model_dump(mode='json'), 'id': made, 'rev': 1,
-                       'name': f'{design.name[:190]} (copy)', 'saved': time.time()})
+        if allowed:
+            safekeeping.write(target / 'claude.json', allowed)
+        store(target, {**data, 'id': made, 'rev': 1, 'saved': time.time()})
     except BaseException:
         shutil.rmtree(target, ignore_errors=True)
         raise
-    return {'id': made}
+    return made
 
 
 @app.post('/api/projects/{project}/product')
@@ -1260,6 +1275,229 @@ def download(project: uuid.UUID, ending: Literal[ENDINGS]):
     name = re.sub(r'[^\w .-]+', '_', load(folder)['name']).strip('. ') or 'album'
     return FileResponse(folder / f'export{ending}', filename=f'{name}{ending}',
                         media_type='application/octet-stream')
+
+
+# ---------- Claude ----------
+# The user switches this on for each album, in two steps: to work on it, and to see small photos.
+# Claude has a key of its own that only opens the addresses under /claude, and it changes nothing
+# but the copies that it made. claude/server.mjs is the program that uses them.
+
+class Allowed(BaseModel):
+    work: bool = False
+    photos: bool = False
+
+
+def allowed_in(folder):
+    """{'work', 'photos', 'of': the album this is Claude's copy of}. Nothing unless switched on."""
+    path = folder / 'claude.json'
+    found = safekeeping.read(path) if path.exists() else {}
+    work = found.get('work') is True
+    return {'work': work, 'photos': work and found.get('photos') is True, 'of': found.get('of')}
+
+
+@app.get('/api/claude')
+def claude_state():
+    return {'key': (DATA / 'claude.json').exists()}
+
+
+@app.post('/api/claude/key')
+async def claude_key():
+    """A new key; the old one stops working. Only its hash is stored, so it is shown once."""
+    key = secrets.token_urlsafe(32)
+    safekeeping.write(DATA / 'claude.json', {'hash': hashlib.sha256(key.encode()).hexdigest()})
+    return {'key': key}
+
+
+@app.delete('/api/claude/key')
+async def claude_lock():
+    (DATA / 'claude.json').unlink(missing_ok=True)
+    return {}
+
+
+@app.get('/api/claude/album-maker.mcpb')
+def claude_extension(at: Annotated[str, Field(pattern=r'^https?://[^\s"<>]{1,300}$')]):
+    """The program as an extension for Claude Desktop; `at` is the address of this app."""
+    here, out = Path(__file__).parent, io.BytesIO()
+    manifest = json.loads((here / 'claude' / 'manifest.json').read_text('utf-8'))
+    manifest['user_config']['url']['default'] = at
+    with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as pack:
+        pack.writestr('manifest.json', json.dumps(manifest, indent=2))
+        pack.writestr('package.json', '{"type": "module"}')
+        for name in ('claude/server.mjs', 'static/layouts.js', 'static/geometry.js'):
+            pack.write(here / name, name)
+    return Response(out.getvalue(), media_type='application/octet-stream', headers={
+        'Content-Disposition': 'attachment; filename="album-maker.mcpb"'})
+
+
+@app.get('/api/projects/{project}/claude')
+def claude_allowed(project: uuid.UUID):
+    return allowed_in(folder_of(project))
+
+
+@app.put('/api/projects/{project}/claude')
+async def claude_allow(project: uuid.UUID, choice: Allowed):
+    """What is switched off for an album is also switched off for the copies Claude made of it."""
+    with locked(project):
+        folder = folder_of(project)
+        safekeeping.write(folder / 'claude.json', {**allowed_in(folder), **choice.model_dump()})
+    for path in (DATA / 'projects').glob('*/claude.json'):
+        with locked(path.parent.name):
+            if path.exists() and (now := allowed_in(path.parent))['of'] == str(project):
+                safekeeping.write(path, {**now, 'work': now['work'] and choice.work,
+                                         'photos': now['photos'] and choice.photos})
+    return allowed_in(folder)
+
+
+def with_key(request: Request):
+    path = DATA / 'claude.json'
+    kind, _, key = request.headers.get('authorization', '').partition(' ')
+    known = safekeeping.read(path)['hash'] if path.exists() else ''
+    given = hashlib.sha256(key.strip().encode()).hexdigest()
+    if kind.lower() != 'bearer' or not known or not secrets.compare_digest(given, known):
+        raise HTTPException(401, 'The key for Claude is not right (any more). Make a new one in '
+                                 'the Claude window of an album')
+
+
+def claude_folder(project: uuid.UUID, _: Annotated[None, Depends(with_key)]):
+    """An album that Claude may work on. All data under /claude must come through here."""
+    folder = DATA / 'projects' / str(project)
+    if not (folder / 'project.json').exists() or not allowed_in(folder)['work']:
+        raise HTTPException(404, 'There is no such album, or it is not switched on for Claude')
+    return folder
+
+
+def claude_photos(folder: Annotated[Path, Depends(claude_folder)]):
+    if not allowed_in(folder)['photos']:
+        raise HTTPException(403, 'The user does not share photos of this album. They can switch '
+                                 'on “Also share small photos” in its Claude window')
+    return folder
+
+
+ForClaude = Annotated[Path, Depends(claude_folder)]
+SeenByClaude = Annotated[Path, Depends(claude_photos)]
+
+
+@app.get('/claude/albums', dependencies=[Depends(with_key)])
+def claude_albums():
+    found = []
+    for path, data in safekeeping.readable((DATA / 'projects').glob('*/project.json')):
+        allowed = allowed_in(path.parent)
+        if allowed.pop('work'):
+            found.append({'id': data['id'], 'name': data['name'], 'pages': data['book']['pages'],
+                          'saved': data['saved'], **allowed})
+    return sorted(found, key=lambda a: a['saved'], reverse=True)
+
+
+@app.get('/claude/albums/{project}')
+def claude_album(folder: ForClaude):
+    """The pages and the photos to choose from, without file names, comments or links."""
+    data = load(folder)
+    return {**{k: data.get(k) for k in ('id', 'name', 'rev', 'book', 'spreads')},
+            'safe': shops.SHOPS[data['print']['shop']]['safe'] if data.get('print') else 5,
+            'photos': [{k: p.get(k) for k in ('id', 'w', 'h', 'taken')} for p in data['photos']],
+            'art': [{k: a[k] for k in ('id', 'w', 'h')}
+                    for a in artwork.listing(folder / 'art')], 'of': allowed_in(folder)['of']}
+
+
+@app.get('/claude/albums/{project}/facts')
+async def claude_facts(folder: ForClaude):
+    """Places, and where faces are, so that the program can keep them in view."""
+    found = await check_photos([uuid.UUID(p['id']) for p in load(folder)['photos']])
+    return {'missing': found['missing'], 'facts': {
+        asset: {k: facts[k] for k in ('w', 'h', 'faces', 'city', 'country')}
+        for asset, facts in found['facts'].items()}}
+
+
+@app.get('/claude/albums/{project}/texts')
+def claude_texts(folder: ForClaude):
+    """Texts that do not fit in their box, or have characters that cannot be printed."""
+    data = load(folder)
+    return pdf_writer.inspect(data if data.get('print') else pdf_writer.plain(data),
+                              {r['id']: r for r in artwork.listing(folder / 'art')})['texts']
+
+
+@app.post('/claude/albums/{project}/copy')
+async def claude_copy(folder: ForClaude):
+    allowed, data = allowed_in(folder), load(folder)
+    if allowed['of']:
+        raise HTTPException(409, 'This is a copy already; work on it, or copy the original')
+    made = sum(allowed_in(p.parent)['of'] == data['id']
+               for p in (DATA / 'projects').glob('*/claude.json'))
+    if made >= 10:
+        raise HTTPException(409, 'There are 10 copies for Claude of this album already. '
+                                 'The user can delete some')
+    return {'id': await duplicate(folder, {**data, 'name': f'{data["name"][:190]} (Claude)'},
+                                  {**allowed, 'of': data['id']})}
+
+
+class Pages(BaseModel):
+    rev: int
+    spreads: dict[PageKey, Spread] = Field(min_length=1, max_length=20)
+
+
+@app.put('/claude/albums/{project}')
+async def claude_save(folder: ForClaude, pages: Pages):
+    """Replace some pages of a copy."""
+    with locked(folder.name):
+        # Once more, because a switch can have been turned while this request waited.
+        if not (allowed := allowed_in(folder))['work'] or not allowed['of']:
+            raise HTTPException(403, 'Claude can only change a copy. Make one first')
+        data = load(folder)
+        if pages.rev != data['rev']:
+            raise HTTPException(409, 'The album was changed meanwhile. Read it again')
+        new = pages.model_dump(mode='json')['spreads']
+        known = {p['id'] for p in data['photos']} | {
+            a['id'] for a in artwork.listing(folder / 'art')} | pictures(data)
+        if not new.keys() <= data['spreads'].keys() or not pictures({'spreads': new}) <= known:
+            raise HTTPException(400, 'That page or photo is not in this album')
+        if data['rev'] > 1:
+            safekeeping.remember(folder, data)
+        data['spreads'].update(new)
+        data.update(rev=data['rev'] + 1, saved=time.time(), by='claude')
+        store(folder, data)
+        return {'rev': data['rev']}
+
+
+@app.get('/claude/albums/{project}/photos/{asset}')
+async def claude_photo(folder: SeenByClaude, asset: uuid.UUID):
+    if str(asset) not in {p['id'] for p in load(folder)['photos']}:
+        raise HTTPException(404, 'That photo is not in this album')
+    return await picture(asset, 'thumbnail', 'no-store')
+
+
+drawing = asyncio.Semaphore(2)
+
+
+@app.get('/claude/albums/{project}/pages/{key}')
+async def claude_page(folder: SeenByClaude, key: PageKey):
+    """A small picture of two pages, or of the cover."""
+    data = load(folder)
+    if key not in data['spreads']:
+        raise HTTPException(404, 'That page is not in this album')
+    data['spreads'] = {key: data['spreads'][key]}
+    data['spreads'][key]['background'].setdefault('images', {})
+    art, files = {r['id'] for r in artwork.listing(folder / 'art')}, {}
+    async with drawing:
+        with tempfile.TemporaryDirectory(prefix='page-') as work:
+            work = Path(work)
+
+            async def one(asset, changes):
+                source = folder / 'art' / f'{asset}.preview.webp'
+                try:
+                    if asset not in art:
+                        source = work / f'{asset}.download'
+                        source.write_bytes((await picture(uuid.UUID(asset), 'preview', '')).body)
+                    made = await asyncio.to_thread(
+                        exporter.decorate if asset in art else exporter.finish,
+                        source, changes, work, work, asset)
+                except (HTTPException, OSError, ValueError):
+                    return  # its place stays white
+                files.update({(asset, name): path for name, path in made.items()})
+            await asyncio.gather(*(one(*w) for w in exporter.wanted(data, art).items()))
+            sheets = pdf_writer.Glance(pdf_writer.plain(data), work)
+            await asyncio.to_thread(exporter.build, sheets, data, files, work, work / 'page.jpg',
+                                    art, sheets.bleeds)
+            return Response((work / 'page.jpg').read_bytes(), media_type='image/jpeg')
 
 
 app.mount('/', StaticFiles(directory=Path(__file__).parent / 'static', html=True))

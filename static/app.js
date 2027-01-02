@@ -823,14 +823,48 @@ $('link-stop').onclick = guarded(async () => {
   await api(`projects/${project.id}/share`, { method: 'DELETE' });
   await loadNotes();
 });
-$('link-copy').onclick = async () => {
-  const input = $('link');
+async function copyFrom(input, what) {
   let done = false;
   try { await navigator.clipboard.writeText(input.value); done = true; } catch { /* It only works on localhost and https. */ }
   input.focus();
   input.setSelectionRange(0, input.value.length);
-  toast(done || document.execCommand('copy') ? 'Link copied' : 'Copy the selected link yourself');
-};
+  toast(done || document.execCommand('copy') ? `${what} copied` : `Copy the selected ${what.toLowerCase()} yourself`);
+}
+$('link-copy').onclick = () => copyFrom($('link'), 'Link');
+
+/* ---------- Claude ---------- */
+async function drawAssistant(fresh = '') {
+  const mine = project, [allowed, { key }] = await Promise.all([api(`projects/${mine.id}/claude`), api('claude')]);
+  if (mine !== project) return;
+  $('claude-work').checked = allowed.work;
+  $('claude-photos').checked = allowed.photos;
+  $('claude-photos').disabled = !allowed.work;
+  $('key-row').hidden = !fresh;
+  $('key').value = fresh;
+  $('key-state').textContent = fresh ? 'This is the key. Copy it now, because you cannot see it again.'
+    : key ? 'There is a key. Claude can use it for every album that is switched on.' : 'Claude needs a key to reach this app.';
+  $('key-make').textContent = key ? 'Make a new key' : 'Make a key';
+  $('key-stop').hidden = !key;
+  $('extension').href = `api/claude/album-maker.mcpb?at=${encodeURIComponent(new URL('.', document.baseURI).href)}`;
+}
+$('claude').onclick = guarded(async () => { await flush(); await drawAssistant(); $('assistant').showModal(); });
+$('assistant-close').onclick = () => $('assistant').close();
+$('claude-work').onchange = $('claude-photos').onchange = guarded(async () => {
+  const work = $('claude-work').checked;
+  try {
+    await api(`projects/${project.id}/claude`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ work, photos: work && $('claude-photos').checked }) });
+  } finally { await drawAssistant($('key').value); }
+});
+$('key-make').onclick = guarded(async () => {
+  if (!$('key-stop').hidden && !confirm('Make a new key? The one that Claude has now stops working.')) return;
+  await drawAssistant((await api('claude/key', { method: 'POST' })).key);
+});
+$('key-stop').onclick = guarded(async () => {
+  if (!confirm('Withdraw the key? Claude cannot reach any album until you give it a new one.')) return;
+  await api('claude/key', { method: 'DELETE' });
+  await drawAssistant();
+});
+$('key-copy').onclick = () => copyFrom($('key'), 'Key');
 
 /* ---------- All pages ---------- */
 const movable = (k) => k !== 'cover' && hasSide(k, 'left') && hasSide(k, 'right');

@@ -78,16 +78,34 @@ You still need an empty `.mcfx` book to start an album. Under **Export**, choose
 
 The app says which sizes to copy from the shop's site. Always check the shop's own preview before you pay. PDF and JPG files use free fonts that look like Arial, Georgia and so on; the editor shows the same ones.
 
+## Work with Claude
+
+Claude can arrange pages, choose photos and write texts. It always works in a copy of your album, and everything is off until you switch it on.
+
+1. Open an album and click **Claude**. Switch on **Let Claude work on this album**. Switch on **Also share small photos** too if Claude may look at the pages and photos; without it Claude only gets the layouts, texts, dates and places.
+2. Click **Make a key** and copy it. Then click **Download the extension**, open that file with Claude Desktop, and paste the key.
+3. Ask, for example, “Look at my album Rome and make the first ten pages calmer”. The result appears in your list of albums as “Rome (Claude)”.
+
+The key only opens albums that are switched on. Claude cannot delete, share or export with it, or change anything in Noodle. What you share goes to Anthropic under the terms of your Claude account.
+
+For Claude Code, with Node 22 or newer and a copy of this repository:
+
+```bash
+claude mcp add album-maker -e ALBUM_URL=http://localhost:8095 -e ALBUM_KEY=your-key -- node /path/to/noodle-pixum/claude/server.mjs
+```
+
+If a proxy with a login of its own is in front of the app, let it pass `/claude/`, which is protected by the key.
+
 ## Back up, restore and update
 
-- **Backup:** click **Download a backup** under the list of albums. It holds all albums, their artwork, comments, earlier versions and saved layouts. Your photos are not in it; they stay in Noodle.
+- **Backup:** click **Download a backup** under the list of albums. It holds all albums, their artwork, comments, earlier versions and saved layouts. Your photos are not in it; they stay in Noodle. The key and the switches for Claude are not in it either.
 - **Restore:** choose that file at **Restore a backup**. Albums that still exist are kept, and the restored ones are added next to them.
 - **Earlier versions:** the app keeps one for every hour you work, and after a day one a day, for 30 days. Deleted albums stay in the trash for 30 days.
 - **Update:** make a backup first, then run `git pull` and `docker compose up -d --build`. Your albums are in the Docker volume `album-data` and stay there.
 
 ## What has not been tested yet
 
-The app is tested automatically, and in Chromium against an imitation of Noodle. Not yet tested are a real Noodle server, opening the result in Fotowelt, uploading to the shops, Safari, Firefox, and real phones. [`CHECKLIST.md`](CHECKLIST.md) lists what to look at. Until then, check every page extra carefully before you order.
+The app is tested automatically, and in Chromium against an imitation of Noodle. Not yet tested are a real Noodle server, the Claude apps, opening the result in Fotowelt, uploading to the shops, Safari, Firefox, and real phones. [`CHECKLIST.md`](CHECKLIST.md) lists what to look at. Until then, check every page extra carefully before you order.
 
 ## For developers
 

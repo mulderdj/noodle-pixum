@@ -7,8 +7,7 @@ from PIL import Image
 
 from mcfx_writer import BLOB_SIZE, END_TAG, Album
 
-TEMPLATE = os.environ.get('MCFX_TEMPLATE', 'template.mcfx')
-pytestmark = pytest.mark.skipif(not os.path.exists(TEMPLATE), reason='set MCFX_TEMPLATE')
+TEMPLATE = os.environ['MCFX_TEMPLATE']  # see conftest.py
 
 
 def read(path):

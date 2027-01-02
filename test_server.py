@@ -18,8 +18,7 @@ import resize
 import server
 from mcfx_writer import END_TAG
 
-TEMPLATE = os.environ.get('MCFX_TEMPLATE', 'template.mcfx')
-pytestmark = pytest.mark.skipif(not os.path.exists(TEMPLATE), reason='set MCFX_TEMPLATE')
+TEMPLATE = os.environ['MCFX_TEMPLATE']  # see conftest.py
 JPEG, HEIC, RAW, CUT = (str(uuid.UUID(int=n)) for n in (1, 2, 3, 4))
 asked = []
 

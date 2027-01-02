@@ -29,7 +29,7 @@ export function matrix(a) {
 }
 
 const made = new Map();
-let store;
+let store, count = 0;
 const svg = (tag, props = {}, ...kids) => {
   const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
   for (const [k, v] of Object.entries(props)) node.setAttribute(k, v);
@@ -43,7 +43,7 @@ export function filter(a, long) {
   const name = JSON.stringify([a, blur]);
   if (!made.has(name)) {
     if (!store) document.body.append(store = svg('svg', { width: 0, height: 0, 'aria-hidden': 'true', style: 'position:absolute' }));
-    const id = `adjust-${made.size}`, colours = a.bw || a.saturation;
+    const id = `adjust-${count++}`, colours = a.bw || a.saturation;
     const light = (change) => svg('feComponentTransfer', {}, ...curves(change).map((v, n) => svg(`feFunc${'RGB'[n]}`, { type: 'table', tableValues: v.map((x) => x.toFixed(4)).join(' ') })));
     const node = svg('filter', { id, x: 0, y: 0, width: '100%', height: '100%', 'color-interpolation-filters': 'sRGB' }, light(colours ? { ...a, warmth: 0 } : a));
     if (colours) { // first the light: stronger colours could be too bright for highlights to save
@@ -53,17 +53,21 @@ export function filter(a, long) {
     node.lastChild.setAttribute('result', 'toned');
     if (blur) {
       const much = Math.round(a.sharpness * 1.5) / 100;
-      node.append(svg('feGaussianBlur', { stdDeviation: blur, result: 'blur' }), svg('feComposite', { in: 'toned', operator: 'arithmetic', k1: 0, k2: 1 + much, k3: -much, k4: 0, in2: 'blur' }));
+      node.append(svg('feGaussianBlur', { stdDeviation: blur, result: 'blur' }),
+        // A blur fades out at the edge of the photo, which would leave a bright rim. Not every browser has edgeMode.
+        svg('feComposite', { in: 'blur', in2: 'toned', operator: 'over', result: 'blur' }),
+        svg('feComposite', { in: 'toned', operator: 'arithmetic', k1: 0, k2: 1 + much, k3: -much, k4: 0, in2: 'blur' }));
     }
     store.append(node);
     made.set(name, id);
   }
   return `url(#${made.get(name)})`;
 }
-/* Dragging a slider makes many filters. Returns true when it dropped them all. */
+/* Dragging a slider makes many filters. This drops those that no picture on the page has. */
+let enough = 200;
 export function tidy() {
-  if (made.size < 600) return false;
-  made.clear();
-  store.replaceChildren();
-  return true;
+  if (made.size < enough) return;
+  const used = new Set(Array.from(document.images, (n) => n.style.filter.match(/adjust-\d+/)?.[0]));
+  for (const [name, id] of made) if (!used.has(id)) { made.delete(name); document.getElementById(id).remove(); }
+  enough = made.size + 200;
 }

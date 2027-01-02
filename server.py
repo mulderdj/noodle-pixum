@@ -837,6 +837,20 @@ def show_art(project: uuid.UUID, key: uuid.UUID,
                         headers={'Cache-Control': 'private, max-age=31536000, immutable'})
 
 
+@app.delete('/api/projects/{project}/art/{key}')
+async def delete_art(project: uuid.UUID, key: uuid.UUID):
+    with locked(project):
+        folder = folder_of(project)
+        if str(key) in pictures(load(folder)):
+            raise HTTPException(409, 'This artwork is still on a page')
+        found = list((folder / 'art').glob(f'{key}.*'))
+        if not found:
+            raise HTTPException(404, 'Image not found')
+        for path in found:
+            path.unlink(missing_ok=True)
+        return {}
+
+
 def secret_of(folder):
     path = folder / 'share.json'
     return safekeeping.read(path)['secret'] if path.exists() else None

@@ -774,3 +774,18 @@ def test_asks_again_for_an_original(client, project, monkeypatch):
     project['spreads']['2']['items'] = [item('photo', asset=JPEG)]
     client.put(url, json=project).raise_for_status()
     assert export(client, url)['warnings'] == [] and len(tries) == 3
+
+
+def test_deletes_artwork_that_is_not_used(client, project):
+    url = f'/api/projects/{project["id"]}'
+    skin = io.BytesIO()
+    Image.new('RGB', (50, 50), 'navy').save(skin, 'PNG')
+    art = client.post(f'{url}/art', content=skin.getvalue()).json()['id']
+    project['spreads']['2']['background']['images'] = {'left': {'asset': art}}
+    rev = client.put(url, json=project).json()['rev']
+    assert client.delete(f'{url}/art/{art}').status_code == 409
+    project['spreads']['2']['background']['images'] = {}
+    client.put(url, json={**project, 'rev': rev}).raise_for_status()
+    assert client.delete(f'{url}/art/{art}').status_code == 200
+    assert client.get(url).json()['art'] == [] and not list(server.DATA.glob(f'projects/*/art/{art}*'))
+    assert client.delete(f'{url}/art/{art}').status_code == 404

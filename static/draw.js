@@ -61,6 +61,7 @@ export function artist({ album, page = () => '0', source, resized }) {
   }
   /* A background image together with the box it fills. */
   const backdrop = (k, side) => ({ ...bled({ ...area(k, side), r: 0 }, k), ...album().spreads[k].background.images[side] });
+  const when = (size) => (size === 'thumbnail' ? 'lazy' : 'eager');
   function drawItem(item, s, size, k = page()) {
     const i = bled(item, k);
     const node = el('div', { className: 'item', style: {
@@ -84,7 +85,7 @@ export function artist({ album, page = () => '0', source, resized }) {
     else if (!i.asset) { node.classList.add('empty'); if (size === 'preview') clip.textContent = 'Drop a photo here'; }
     else {
       const full = cover(i);
-      clip.append(el('img', { src: source(i.asset, size), alt: info(i.asset)?.name || '', draggable: false, style: {
+      clip.append(el('img', { loading: when(size), src: source(i.asset, size), alt: info(i.asset)?.name || '', draggable: false, style: {
         width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px`, filter: tuned(i, Math.max(full.w, full.h) * s) },
       onload() { check(i.asset, this); } }));
     }
@@ -103,7 +104,7 @@ export function artist({ album, page = () => '0', source, resized }) {
       if (!background.images[side]) continue;
       const i = backdrop(k, side), full = cover(i);
       sheet.append(el('div', { className: 'ground', style: { left: `${i.x * s}px`, top: `${i.y * s}px`, width: `${i.w * s}px`, height: `${i.h * s}px`, opacity: i.opacity, overflow: 'hidden' } },
-        el('img', { src: source(i.asset, size), alt: '', draggable: false, onload() { check(i.asset, this); }, style: {
+        el('img', { loading: when(size), src: source(i.asset, size), alt: '', draggable: false, onload() { check(i.asset, this); }, style: {
           width: `${full.w * s}px`, height: `${full.h * s}px`, left: `${(i.w - full.w) * i.fx * s}px`, top: `${(i.h - full.h) * i.fy * s}px`, filter: tuned(i, Math.max(full.w, full.h) * s) } })));
     }
     sheet.append(...list.map((i) => drawItem(i, s, size, k)));

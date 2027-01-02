@@ -5,7 +5,7 @@ const $ = (id) => document.getElementById(id);
 let album, boxes = [];
 const { sheetSize, order, label, drawSheet, artwork, pageOf } = artist({
   album: () => album, resized: () => redraw(),
-  source: (asset) => `${artwork(asset) ? 'art' : 'photo'}/${asset}?v=${album.rev}`,
+  source: (asset, size) => `${artwork(asset) ? 'art' : 'photo'}/${asset}?size=${size}&v=${album.rev}`,
 });
 async function get(path, options) {
   const reply = await fetch(path, options).catch(() => { throw new Error('No connection. Try again later.'); });

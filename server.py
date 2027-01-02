@@ -443,12 +443,16 @@ async def photos(album: uuid.UUID | None = None, page: int = 1):
 @app.get('/api/image/{asset}')
 async def image(asset: uuid.UUID, size: Literal['thumbnail', 'preview'] = 'thumbnail',
                 v: str = ''):
+    # `v` is the version in Noodle: a photo that was edited there gets another address.
+    return await picture(asset, size, 'max-age=31536000, immutable' if v else 'no-cache')
+
+
+async def picture(asset, size, keep):
     reply = await ask('GET', f'/assets/{asset}/thumbnail', params={'size': size, 'edited': 'true'})
     kind = reply.headers.get('content-type', '')
     if not kind.startswith('image/') or 'svg' in kind:
         raise HTTPException(502, 'Not an image')
-    return Response(reply.content, media_type=kind, headers={
-        'Cache-Control': 'private, max-age=86400' if v else 'private, no-cache'})
+    return Response(reply.content, media_type=kind, headers={'Cache-Control': f'private, {keep}'})
 
 
 def folder_of(project: uuid.UUID):
@@ -998,15 +1002,18 @@ def check_used(folder, asset):
 
 
 @app.get('/share/{project}/{secret}/photo/{asset}')
-async def shared_photo(folder: Shared, asset: uuid.UUID, v: str = ''):
+async def shared_photo(folder: Shared, asset: uuid.UUID, v: str = '',
+                       size: Literal['thumbnail', 'preview'] = 'preview'):
     check_used(folder, asset)
-    return await image(asset, 'preview', v)
+    # `v` counts the changes of the album here, and does not tell when a photo was edited.
+    return await picture(asset, size, 'max-age=86400' if v else 'no-cache')
 
 
 @app.get('/share/{project}/{secret}/art/{asset}')
-def shared_art(folder: Shared, project: uuid.UUID, asset: uuid.UUID):
+def shared_art(folder: Shared, project: uuid.UUID, asset: uuid.UUID,
+               size: Literal['thumbnail', 'preview'] = 'preview'):
     check_used(folder, asset)
-    return show_art(project, asset, 'preview')
+    return show_art(project, asset, size)
 
 
 @app.post('/share/{project}/{secret}/comments')
